@@ -1,6 +1,5 @@
 //! A failed websocket upgrade must only close the websocket transport:
 //! the polling transport of the session is still valid and must keep working.
-//! A real http server is required to test the whole upgrade path.
 
 use std::{sync::Arc, time::Duration};
 
@@ -13,15 +12,11 @@ use engineioxide::{
     socket::{DisconnectReason, Socket},
 };
 use futures_util::{SinkExt, StreamExt};
-use hyper_util::rt::TokioIo;
-use tokio::{net::TcpListener, sync::mpsc};
-use tokio_tungstenite::{
-    MaybeTlsStream, WebSocketStream, connect_async,
-    tungstenite::{Message, protocol::CloseFrame},
-};
+use tokio::sync::mpsc;
+use tokio_tungstenite::{WebSocketStream, tungstenite::Message};
 
 mod fixture;
-use fixture::{create_polling_connection, send_req};
+use fixture::{StreamImpl, create_polling_connection, create_ws_upgrade_connection, send_req};
 
 const TIMEOUT: Duration = Duration::from_secs(1);
 
@@ -44,18 +39,16 @@ impl EngineIoHandler for MyHandler {
     fn on_binary(self: &Arc<Self>, _data: Bytes, _socket: Arc<Socket<()>>) {}
 }
 
-type Ws = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
+type Ws = WebSocketStream<StreamImpl>;
 
 struct Server {
     svc: EngineIoService<MyHandler>,
-    addr: std::net::SocketAddr,
     sid: String,
     socket: Arc<Socket<()>>,
     disconnect_rx: mpsc::UnboundedReceiver<DisconnectReason>,
 }
 
 impl Server {
-    /// Start a http server with a polling session.
     async fn start() -> Self {
         let (socket_tx, mut socket_rx) = mpsc::unbounded_channel();
         let (disconnect_tx, disconnect_rx) = mpsc::unbounded_channel();
@@ -70,24 +63,10 @@ impl Server {
         });
         let mut svc = EngineIoService::with_config(handler, config);
 
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let http_svc = svc.clone();
-        tokio::spawn(async move {
-            loop {
-                let (stream, _) = listener.accept().await.unwrap();
-                let conn = hyper::server::conn::http1::Builder::new()
-                    .serve_connection(TokioIo::new(stream), http_svc.clone())
-                    .with_upgrades();
-                tokio::spawn(conn);
-            }
-        });
-
         let sid = create_polling_connection(&mut svc).await;
         let socket = socket_rx.recv().await.unwrap();
         Self {
             svc,
-            addr,
             sid,
             socket,
             disconnect_rx,
@@ -95,13 +74,10 @@ impl Server {
     }
 
     /// Start a websocket upgrade of the session.
-    async fn upgrade(&self) -> Ws {
-        let url = format!(
-            "ws://{}/engine.io/?EIO=4&transport=websocket&sid={}",
-            self.addr, self.sid
-        );
-        let (ws, _) = connect_async(url).await.unwrap();
-        // Give the server the time to process the 101 and to start its handshake.
+    async fn upgrade(&mut self) -> Ws {
+        let sid = self.sid.parse().unwrap();
+        let ws = create_ws_upgrade_connection(&mut self.svc, sid).await;
+        // Give the server the time to start its handshake.
         tokio::time::sleep(Duration::from_millis(20)).await;
         ws
     }
@@ -150,7 +126,7 @@ async fn wait_closed(ws: &mut Ws) {
 async fn client_closing_during_the_probe_keeps_the_session() {
     let mut server = Server::start().await;
     let mut ws = server.upgrade().await;
-    ws.close(None::<CloseFrame>).await.unwrap();
+    ws.close(None).await.unwrap();
     wait_closed(&mut ws).await;
 
     server.assert_polling_works().await;
@@ -207,7 +183,7 @@ async fn failure_after_the_ping_probe_keeps_the_session() {
 async fn polling_is_not_answered_with_noop_after_a_failed_upgrade() {
     let mut server = Server::start().await;
     let mut ws = server.upgrade().await;
-    ws.close(None::<CloseFrame>).await.unwrap();
+    ws.close(None).await.unwrap();
     wait_closed(&mut ws).await;
     tokio::time::sleep(Duration::from_millis(50)).await;
 

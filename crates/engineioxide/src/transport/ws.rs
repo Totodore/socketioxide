@@ -66,29 +66,14 @@ pub fn new_req<R: Send + 'static, B, H: EngineIoHandler>(
         .clone();
 
     tokio::spawn(async move {
-        let conn = hyper::upgrade::on(req)
-            .await
-            .map(hyper_util::rt::TokioIo::new);
-
-        let res = match conn {
-            Ok(conn) => on_init(engine, conn, protocol, sid, parts).await,
+        match hyper::upgrade::on(req).await {
+            Ok(conn) => {
+                let conn = hyper_util::rt::TokioIo::new(conn);
+                on_init(engine, conn, protocol, sid, parts).await.ok();
+            }
             Err(_e) => {
                 #[cfg(feature = "tracing")]
                 tracing::debug!("ws upgrade error: {}", _e);
-                return;
-            }
-        };
-
-        match res {
-            Ok(_) => {
-                #[cfg(feature = "tracing")]
-                tracing::debug!(?sid, "ws closed")
-            }
-            // Only the websocket is closed here: if it was a failed upgrade,
-            // the polling transport of the session is still valid.
-            Err(_e) => {
-                #[cfg(feature = "tracing")]
-                tracing::debug!(?sid, "ws closed with error: {_e}");
             }
         }
     });
@@ -106,6 +91,33 @@ pub fn new_req<R: Send + 'static, B, H: EngineIoHandler>(
     tracing::instrument(level = "trace", name = "init_websocket", skip(engine, conn, req_data))
 )]
 pub async fn on_init<H: EngineIoHandler, S>(
+    engine: Arc<EngineIo<H>>,
+    conn: S,
+    protocol: ProtocolVersion,
+    sid: Option<Sid>,
+    req_data: Parts,
+) -> Result<(), Error>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let res = serve_ws_conn(engine, conn, protocol, sid, req_data).await;
+    match &res {
+        Ok(()) => {
+            #[cfg(feature = "tracing")]
+            tracing::debug!(?sid, "ws closed")
+        }
+        // Only the websocket is closed here: if it was a failed upgrade,
+        // the polling transport of the session is still valid.
+        Err(_e) => {
+            #[cfg(feature = "tracing")]
+            tracing::debug!(?sid, "ws closed with error: {_e}");
+        }
+    }
+    res
+}
+
+/// Run a websocket connection until it is closed.
+async fn serve_ws_conn<H: EngineIoHandler, S>(
     engine: Arc<EngineIo<H>>,
     conn: S,
     protocol: ProtocolVersion,
