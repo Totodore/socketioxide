@@ -6,10 +6,8 @@ use std::{
     time::{Duration, Instant},
 };
 
-use crate::{
-    Uid,
-    adapter::remote_packet::{RequestOut, RequestTypeIn, RequestTypeOut},
-};
+use super::remote_packet::{RequestOut, RequestTypeIn, RequestTypeOut};
+use crate::Uid;
 
 /// Tracks the liveness of remote nodes based on the heartbeats they send.
 pub struct HeartbeatTracker {

@@ -151,14 +151,12 @@ use drivers::{ChanItem, Driver, MessageStream};
 use futures_core::Stream;
 use futures_util::{StreamExt, future::Either};
 use serde::{Serialize, de::DeserializeOwned};
-use socketioxide_core::adapter::init::InitRes as CoreInitRes;
-use socketioxide_core::adapter::operations::RemoteOperations;
-use socketioxide_core::adapter::remote_packet::{
-    RequestIn, RequestOut, RequestTypeOut, Response, ResponseTypeId,
-};
-use socketioxide_core::adapter::request::RemoteRequestHandler;
-use socketioxide_core::adapter::stream::{
-    AckStream, DropStream, ResponseHandlers, insert_response_handler, wait_responses,
+use socketioxide_core::adapter::remote::{
+    InitRes as CoreInitRes,
+    operations::RemoteOperations,
+    remote_packet::{RequestIn, RequestOut, RequestTypeOut, Response, ResponseTypeId},
+    request::RemoteRequestHandler,
+    stream::{AckStream, DropStream, ResponseHandlers, insert_response_handler, wait_responses},
 };
 use socketioxide_core::{
     Sid, Uid,

@@ -1,4 +1,8 @@
-//! Generic init future for remote adapters.
+//! Shared building blocks for remote adapters.
+//!
+//! This module groups the transport agnostic parts every remote adapter needs:
+//! the request/response packets, the heartbeat logic, the shared outbound
+//! operations and the generic init future ([`InitRes`]).
 
 use std::{
     fmt,
@@ -10,6 +14,12 @@ use std::{
 use futures_core::future::BoxFuture;
 
 use crate::adapter::Spawnable;
+
+pub mod heartbeat;
+pub mod operations;
+pub mod remote_packet;
+pub mod request;
+pub mod stream;
 
 /// The result of an adapter init future.
 #[must_use = "futures do nothing unless you `.await` or poll them"]

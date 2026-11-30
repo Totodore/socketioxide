@@ -10,13 +10,10 @@ use std::{fmt, future::Future, sync::Arc};
 use futures_util::StreamExt;
 use serde::Serialize;
 
+use super::remote_packet::{RequestIn, RequestTypeIn, Response, ResponseType};
 use crate::{
     Sid, Uid,
-    adapter::{
-        BroadcastOptions, CoreLocalAdapter, Room, SocketEmitter,
-        errors::AdapterError,
-        remote_packet::{RequestIn, RequestTypeIn, Response, ResponseType},
-    },
+    adapter::{BroadcastOptions, CoreLocalAdapter, Room, SocketEmitter, errors::AdapterError},
     packet::Packet,
 };
 

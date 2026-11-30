@@ -99,22 +99,24 @@ use std::{
 use futures_core::{Stream, future::Future};
 use futures_util::{StreamExt, future::Either};
 use serde::{Serialize, de::DeserializeOwned};
-use socketioxide_core::adapter::remote_packet::{
-    RequestIn, RequestOut, RequestTypeIn, RequestTypeOut, Response, ResponseTypeId,
-};
-use socketioxide_core::adapter::request::RemoteRequestHandler;
 use socketioxide_core::{
     Sid, Uid,
     adapter::errors::{AdapterError, BroadcastError},
     adapter::{
         BroadcastOptions, CoreAdapter, CoreLocalAdapter, DefinedAdapter, RemoteSocketData, Room,
         RoomParam, SocketEmitter,
-        heartbeat::{HeartbeatSender, HeartbeatTracker, heartbeat_loop},
-        init::InitRes as CoreInitRes,
-        operations::RemoteOperations,
-        stream::{
-            AckStream, ChanStream, DropStream, ResponseHandlers, insert_response_handler,
-            wait_responses,
+        remote::{
+            InitRes as CoreInitRes,
+            heartbeat::{HeartbeatSender, HeartbeatTracker, heartbeat_loop},
+            operations::RemoteOperations,
+            remote_packet::{
+                RequestIn, RequestOut, RequestTypeIn, RequestTypeOut, Response, ResponseTypeId,
+            },
+            request::RemoteRequestHandler,
+            stream::{
+                AckStream, ChanStream, DropStream, ResponseHandlers, insert_response_handler,
+                wait_responses,
+            },
         },
     },
     packet::Packet,
@@ -688,8 +690,7 @@ impl<E: SocketEmitter, D: Driver> RemoteRequestHandler<E> for CustomMongoDbAdapt
 }
 
 /// The result of the init future.
-#[allow(type_alias_bounds)]
-pub type InitRes<D: Driver> = CoreInitRes<D::Error>;
+pub type InitRes<D> = CoreInitRes<<D as Driver>::Error>;
 
 fn decode_mongodb_ack<E: DeserializeOwned + fmt::Debug>(
     item: Item,

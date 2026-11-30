@@ -11,12 +11,12 @@ use futures_core::Stream;
 use futures_util::StreamExt;
 use serde::de::DeserializeOwned;
 
+use super::remote_packet::{RequestOut, RequestTypeOut, Response, ResponseTypeId};
 use crate::{
     Sid, Uid,
     adapter::{
         BroadcastOptions, CoreLocalAdapter, RemoteSocketData, Room, RoomParam, SocketEmitter,
         errors::{AdapterError, BroadcastError},
-        remote_packet::{RequestOut, RequestTypeOut, Response, ResponseTypeId},
     },
     packet::Packet,
 };
@@ -153,7 +153,6 @@ pub trait RemoteOperations<E: SocketEmitter>: Send + Sync + 'static {
         opts: BroadcastOptions,
         rooms: impl RoomParam,
     ) -> impl Future<Output = Result<(), Self::Error>> + Send {
-        // Collected before creating the future so it does not have to be `Send`.
         let rooms: Vec<Room> = rooms.into_room_iter().collect();
         async move {
             let uid = self.uid();

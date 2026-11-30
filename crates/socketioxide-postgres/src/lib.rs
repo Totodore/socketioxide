@@ -63,16 +63,18 @@ use socketioxide_core::{
         BroadcastOptions, CoreAdapter, CoreLocalAdapter, DefinedAdapter, RemoteSocketData, Room,
         RoomParam, SocketEmitter,
         errors::{AdapterError, BroadcastError},
-        heartbeat::{HeartbeatSender, HeartbeatTracker, heartbeat_loop},
-        init::InitRes as CoreInitRes,
-        operations::RemoteOperations,
-        remote_packet::{
-            RequestIn, RequestOut, RequestTypeIn, RequestTypeOut, Response, ResponseTypeId,
-        },
-        request::RemoteRequestHandler,
-        stream::{
-            AckStream, ChanStream, DropStream, ResponseHandlers, insert_response_handler,
-            wait_responses,
+        remote::{
+            InitRes as CoreInitRes,
+            heartbeat::{HeartbeatSender, HeartbeatTracker, heartbeat_loop},
+            operations::RemoteOperations,
+            remote_packet::{
+                RequestIn, RequestOut, RequestTypeIn, RequestTypeOut, Response, ResponseTypeId,
+            },
+            request::RemoteRequestHandler,
+            stream::{
+                AckStream, ChanStream, DropStream, ResponseHandlers, insert_response_handler,
+                wait_responses,
+            },
         },
     },
     packet::Packet,
@@ -920,8 +922,7 @@ fn hash_chan(chan: &str) -> String {
 }
 
 /// The result of the init future.
-#[allow(type_alias_bounds)]
-pub type InitRes<D: Driver> = CoreInitRes<D::Error>;
+pub type InitRes<D> = CoreInitRes<<D as Driver>::Error>;
 
 /// Resolve an ack payload either from a direct notify payload
 /// or an attachment that might be JSON or MsgPack.

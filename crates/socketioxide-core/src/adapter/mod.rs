@@ -26,17 +26,7 @@ use errors::{AdapterError, BroadcastError, SocketError};
 
 pub mod errors;
 #[cfg(feature = "remote-adapter")]
-pub mod heartbeat;
-#[cfg(feature = "remote-adapter")]
-pub mod init;
-#[cfg(feature = "remote-adapter")]
-pub mod operations;
-#[cfg(feature = "remote-adapter")]
-pub mod remote_packet;
-#[cfg(feature = "remote-adapter")]
-pub mod request;
-#[cfg(feature = "remote-adapter")]
-pub mod stream;
+pub mod remote;
 
 /// A room identifier
 pub type Room = Cow<'static, str>;
