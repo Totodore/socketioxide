@@ -14,7 +14,7 @@ use engineioxide::{
     service::EngineIoService,
     socket::{DisconnectReason, Socket},
 };
-use futures_util::StreamExt;
+use futures_util::{SinkExt, StreamExt};
 use http::Request;
 use tokio::{io::DuplexStream, sync::mpsc};
 use tokio_tungstenite::{
@@ -134,7 +134,8 @@ async fn heartbeat_timeout_with_a_parked_writer_calls_the_disconnect_handler() {
     assert_eq!(reason, DisconnectReason::HeartbeatTimeout);
 }
 
-/// The connection must not stay open forever after the session is closed.
+/// The connection must not stay open forever after the session is closed,
+/// even if the client never reads again.
 #[tokio::test]
 async fn closing_a_session_with_a_parked_writer_closes_the_connection() {
     let mut server = connect(long_heartbeat()).await;
@@ -145,10 +146,12 @@ async fn closing_a_session_with_a_parked_writer_closes_the_connection() {
         .expect("the disconnect handler should have been called")
         .unwrap();
 
-    // Let the bounded close attempt fail before reading.
-    tokio::time::sleep(Duration::from_millis(1500)).await;
+    // The client must not read here: it would let the server complete its closing handshake.
+    // Writing is enough to observe the end of the connection: nothing reads the pipe anymore so
+    // the writes wait once it is full, and they only fail when the server drops its side.
     tokio::time::timeout(TIMEOUT, async {
-        while let Some(Ok(_)) = server.client.next().await {}
+        let msg = Message::binary(vec![0u8; 1024]);
+        while server.client.send(msg.clone()).await.is_ok() {}
     })
     .await
     .expect("the connection should have been closed");

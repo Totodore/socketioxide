@@ -331,7 +331,6 @@ async fn forward_to_socket<H: EngineIoHandler, S>(
                         None => break
                     }
                 }
-                _ = socket.cancellation_token.cancelled() => break,
                 Ok(()) = volatile_rx.changed() => {
                     let val = volatile_rx.borrow_and_update().clone();
                     if let Some(packets) = val {
