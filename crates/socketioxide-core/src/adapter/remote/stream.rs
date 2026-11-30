@@ -16,9 +16,9 @@ use pin_project_lite::pin_project;
 use serde::de::DeserializeOwned;
 use tokio::{sync::mpsc, time};
 
+use super::remote_packet::{Response, ResponseType, ResponseTypeId};
 use crate::Sid;
 use crate::adapter::AckStreamItem;
-use crate::adapter::remote_packet::{Response, ResponseType, ResponseTypeId};
 
 use crate::adapter::SocketEmitter;
 
@@ -259,7 +259,7 @@ mod tests {
     use std::time::Duration;
 
     use crate::adapter::errors::SocketError;
-    use crate::adapter::remote_packet::{Response, ResponseType};
+    use crate::adapter::remote::remote_packet::{Response, ResponseType};
     use crate::adapter::{AckStreamItem, BroadcastIter, RemoteSocketData, SocketEmitter};
     use crate::packet::Packet;
     use crate::parser::{Parse, test::StubParser};
