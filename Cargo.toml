@@ -3,7 +3,6 @@ edition = "2024"
 rust-version = "1.94.0"
 authors = ["Théodore Prévot <"]
 repository = "https://github.com/totodore/socketioxide"
-homepage = "https://github.com/totodore/socketioxide"
 keywords = ["socketio", "tower", "axum", "hyper", "websocket"]
 readme = "README.md"
 categories = [

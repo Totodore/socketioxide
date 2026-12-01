@@ -5,7 +5,6 @@ edition.workspace = true
 rust-version.workspace = true
 authors.workspace = true
 repository.workspace = true
-homepage.workspace = true
 keywords.workspace = true
 categories.workspace = true
 license.workspace = true
@@ -31,3 +30,6 @@ path = "socketioxide.rs"
 v4 = ["socketioxide/v4"]
 v5 = []
 msgpack = ["socketioxide/msgpack"]
+
+[lints]
+workspace = true
