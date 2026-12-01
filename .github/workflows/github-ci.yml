@@ -106,7 +106,7 @@ jobs:
 
       - name: check --feature-powerset
         run: |
-          cargo hack check --feature-powerset --no-dev-deps \
+          cargo hack check --feature-powerset \
           -p socketioxide \
           -p engineioxide \
           -p engineioxide-core \
