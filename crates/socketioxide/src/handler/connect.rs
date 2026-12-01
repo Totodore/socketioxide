@@ -15,6 +15,9 @@
 //!     you can't send messages to it from the middleware.
 //! </div>
 //!
+//! The client can leave while a middleware is running. Use [`Socket::closed`] to stop a slow
+//! middleware as soon as the connection is closed, or [`Socket::is_closed`] to check it.
+//!
 //! Middlewares must be async and can be chained.
 //! They are defined with the [`ConnectMiddleware`] trait which is automatically implemented for any
 //! closure with up to 16 arguments with the following signature:
