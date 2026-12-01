@@ -316,7 +316,7 @@ async fn run_forward_task<H: EngineIoHandler, S>(
                 };
                 let rem = std::iter::from_fn(|| buffered_rx.try_recv().ok()).flatten();
                 for packet in packets.into_iter().chain(rem) {
-                    emit_ws_message(tx, packet, socket.protocol, socket.id).await;
+                    emit_ws_message::<S, H>(tx, packet, socket).await;
                 }
             }
             Ok(()) = volatile_rx.changed() => {
@@ -325,7 +325,7 @@ async fn run_forward_task<H: EngineIoHandler, S>(
                     #[cfg(feature = "tracing")]
                     tracing::debug!(sid = %socket.id, "ws volatile flush: {} packets", packets.len());
                     for item in packets {
-                        emit_ws_message(tx, item, socket.protocol, socket.id).await;
+                        emit_ws_message::<S, H>(tx, item, socket).await;
                     }
                 }
             },
@@ -337,17 +337,16 @@ async fn run_forward_task<H: EngineIoHandler, S>(
     }
 }
 
-async fn emit_ws_message<S>(
+async fn emit_ws_message<S, H: EngineIoHandler>(
     tx: &mut SplitSink<WebSocketStream<S>, Message>,
     item: Packet,
-    protocol: ProtocolVersion,
-    sid: Sid,
+    socket: &Socket<H::Data>,
 ) where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let res = match item {
         Packet::Binary(bin) | Packet::BinaryV3(bin) => {
-            if protocol == ProtocolVersion::V3 {
+            if socket.protocol == ProtocolVersion::V3 {
                 // v3 protocol requires packet type as the first byte.
                 // This requires a new buffer. This is OK as it is only for the V3 protocol.
                 let mut buff = Vec::with_capacity(bin.len() + 1);
@@ -370,7 +369,7 @@ async fn emit_ws_message<S>(
 
     if let Err(_e) = res {
         #[cfg(feature = "tracing")]
-        tracing::debug!(%sid, "error sending packet: {}", _e);
+        tracing::debug!(sid = %socket.id, "error sending packet: {}", _e);
     }
 }
 
