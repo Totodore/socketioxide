@@ -4,7 +4,7 @@
 //! Other functions are used internally to handle the websocket connection through tasks and channels
 //! and to handle upgrade from polling to ws
 
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 use futures_util::{
     SinkExt, StreamExt, TryStreamExt,
@@ -29,6 +29,9 @@ use crate::{
     DisconnectReason, Socket, body::ResponseBody, config::EngineIoConfig, engine::EngineIo,
     errors::Error, handler::EngineIoHandler, socket::InternalRx, transport::make_open_packet,
 };
+
+/// The time given to a client to read the last packets and the close frame of its connection.
+const WS_CLOSE_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// Create a response for websocket upgrade
 fn ws_response<B>(ws_key: &HeaderValue) -> Response<ResponseBody<B>> {
@@ -268,97 +271,118 @@ async fn forward_to_socket<H: EngineIoHandler, S>(
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     // A polling request that was in progress during the upgrade may still hold the lock.
-    let lock = socket.internal_rx.lock();
-    let Some(mut internal_rx) = lock
+    let lock = socket
+        .internal_rx
+        .lock()
         .with_cancellation_token(&socket.cancellation_token)
-        .await
-    else {
+        .await;
+
+    let Some(mut internal_rx) = lock else {
         #[cfg(feature = "tracing")]
         tracing::debug!(sid = %socket.id, "session closed before starting the ws writer");
         return;
     };
+
+    // Forward buffered packets until the channel is closed or the session is cancelled.
+    if run_forward_task::<H, S>(&mut internal_rx, &socket, &mut tx)
+        .with_cancellation_token(&socket.cancellation_token)
+        .await
+        .is_none()
+    {
+        #[cfg(feature = "tracing")]
+        tracing::trace!(sid = %socket.id, "forward to ws task is being closed forcefully");
+    }
+
+    #[cfg(feature = "tracing")]
+    tracing::trace!(sid = %socket.id, "ws closing flush");
+
+    // Same here, the client may not read anything anymore.
+    let close = async {
+        tx.flush().await.ok();
+        tx.close().await.ok();
+    };
+    tokio::time::timeout(WS_CLOSE_TIMEOUT, close).await.ok();
+}
+
+async fn run_forward_task<H: EngineIoHandler, S>(
+    internal_rx: &mut InternalRx,
+    socket: &Socket<H::Data>,
+    tx: &mut SplitSink<WebSocketStream<S>, Message>,
+) where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
     let InternalRx {
         buffered_rx,
         volatile_rx,
         ..
-    } = &mut *internal_rx;
+    } = internal_rx;
 
-    // map a packet to a websocket message
-    // It is declared as a macro rather than a closure to avoid ownership issues
-    macro_rules! map_fn {
-            ($item:ident) => {
-                let res = match $item {
-                    Packet::Binary(bin) | Packet::BinaryV3(bin) => {
-                        if socket.protocol == ProtocolVersion::V3 {
-                            // v3 protocol requires packet type as the first byte.
-                            // This requires a new buffer. This is OK as it is only for the V3 protocol.
-                            let mut buff = Vec::with_capacity(bin.len() + 1);
-                            buff.push(0x04);
-                            buff.extend(bin);
-                            tx.feed(Message::Binary(buff.into())).await
-                        } else {
-                            tx.feed(Message::Binary(bin)).await
-                        }
-                    }
-                    // A Noop Packet maybe sent by the server to upgrade from a polling connection
-                    // In the case that the packet was not poll in time it will remain in the buffer and therefore
-                    // it should be discarded here
-                    Packet::Noop => Ok(()),
-                    _ => {
-                        let packet: String = $item.try_into().unwrap();
-                        tx.feed(Message::Text(packet.into())).await
-                    }
-                };
-                if let Err(_e) = res {
-                    #[cfg(feature = "tracing")]
-                    tracing::debug!("[sid={}] error sending packet: {}", socket.id, _e);
-                }
-            };
-        }
-
-    // Forward buffered packets until the channel is closed or the session is cancelled.
     loop {
         tokio::select! {
             biased;
             items = buffered_rx.recv() => {
-                match items {
-                    Some(packets) => {
-                        for item in packets {
-                            map_fn!(item);
-                        }
-                        while let Ok(packets) = buffered_rx.try_recv() {
-                            for item in packets {
-                                map_fn!(item);
-                            }
-                        }
-                    }
-                    None => break
+                let Some(packets) = items else {
+                    break;  // buffered_rx is closed, breaking the task
+                };
+                let rem = std::iter::from_fn(|| buffered_rx.try_recv().ok()).flatten();
+                for packet in packets.into_iter().chain(rem) {
+                    emit_ws_message::<S, H>(tx, packet, socket).await;
                 }
             }
-            _ = socket.cancellation_token.cancelled() => break,
             Ok(()) = volatile_rx.changed() => {
                 let val = volatile_rx.borrow_and_update().clone();
                 if let Some(packets) = val {
                     #[cfg(feature = "tracing")]
-                    tracing::debug!(sid = ?socket.id, "ws volatile flush: {} packets", packets.len());
+                    tracing::debug!(sid = %socket.id, "ws volatile flush: {} packets", packets.len());
                     for item in packets {
-                        map_fn!(item);
+                        emit_ws_message::<S, H>(tx, item, socket).await;
                     }
                 }
             },
         }
 
         #[cfg(feature = "tracing")]
-        tracing::trace!(sid = %socket.id, "ws flush");
+        tracing::trace!(sid = %socket.id, "internal buffer is now empty, parking task and flushing ws");
         tx.flush().await.ok();
     }
-
-    #[cfg(feature = "tracing")]
-    tracing::trace!(sid = %socket.id, "ws closing flush");
-
-    tx.flush().await.ok();
-    tx.close().await.ok();
 }
+
+async fn emit_ws_message<S, H: EngineIoHandler>(
+    tx: &mut SplitSink<WebSocketStream<S>, Message>,
+    item: Packet,
+    socket: &Socket<H::Data>,
+) where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let res = match item {
+        Packet::Binary(bin) | Packet::BinaryV3(bin) => {
+            if socket.protocol == ProtocolVersion::V3 {
+                // v3 protocol requires packet type as the first byte.
+                // This requires a new buffer. This is OK as it is only for the V3 protocol.
+                let mut buff = Vec::with_capacity(bin.len() + 1);
+                buff.push(0x04);
+                buff.extend(bin);
+                tx.feed(Message::Binary(buff.into())).await
+            } else {
+                tx.feed(Message::Binary(bin)).await
+            }
+        }
+        // A Noop Packet maybe sent by the server to upgrade from a polling connection
+        // In the case that the packet was not poll in time it will remain in the buffer and therefore
+        // it should be discarded here
+        Packet::Noop => Ok(()),
+        _ => {
+            let packet: String = item.into();
+            tx.feed(Message::Text(packet.into())).await
+        }
+    };
+
+    if let Err(_e) = res {
+        #[cfg(feature = "tracing")]
+        tracing::debug!(sid = %socket.id, "error sending packet: {}", _e);
+    }
+}
+
 /// Send a Engine.IO [`OpenPacket`] to initiate a websocket connection
 async fn init_handshake<S>(
     sid: Sid,
