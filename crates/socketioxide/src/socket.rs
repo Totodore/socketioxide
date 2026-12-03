@@ -6,8 +6,8 @@ use std::{
     fmt::{self, Debug},
     future::Future,
     sync::{
-        Arc, Mutex, RwLock,
-        atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering},
+        Arc, Mutex, RwLock, RwLockReadGuard,
+        atomic::{AtomicI64, AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -281,6 +281,28 @@ impl From<BroadcastError> for RemoteActionError {
 /// The minimal number of pending acks before looking for the abandoned ones.
 const ACK_SWEEP_MIN: usize = 64;
 
+/// The lifecycle of a [`Socket`] in its namespace. It only moves forward:
+/// a client joining the namespace again gets a new [`Socket`].
+enum Lifecycle {
+    /// The connect middlewares are running or the connect packet is not sent yet.
+    Created,
+    /// The connect packet is sent.
+    Connected,
+    /// The socket is closed, possibly without ever being connected.
+    ///
+    /// The reason is kept as long as a disconnect handler is still to be called with it:
+    /// there is none if a handler was already called or if the socket was never connected.
+    Disconnected(Option<DisconnectReason>),
+}
+
+/// The [`Lifecycle`] of a socket and its disconnect handler, kept under the same lock:
+/// whatever the order of [`Socket::close`] and [`Socket::on_disconnect`],
+/// the disconnect handler of a connected socket is called once.
+struct SocketState<A: Adapter> {
+    lifecycle: Lifecycle,
+    disconnect_handler: Option<BoxedDisconnectHandler<A>>,
+}
+
 /// A Socket represents a client connected to a namespace.
 /// It is used to send and receive messages from the client, join and leave rooms, etc.
 /// The socket struct itself should not be used directly, but through a [`SocketRef`](crate::extract::SocketRef).
@@ -288,12 +310,11 @@ pub struct Socket<A: Adapter = LocalAdapter> {
     pub(crate) ns: Arc<Namespace<A>>,
     message_handlers: RwLock<HashMap<Cow<'static, str>, BoxedMessageHandler<A>>>,
     fallback_message_handler: RwLock<Option<BoxedMessageHandler<A>>>,
-    disconnect_handler: Mutex<Option<BoxedDisconnectHandler<A>>>,
+    state: RwLock<SocketState<A>>,
     ack_message: Mutex<HashMap<i64, oneshot::Sender<AckResult<Value>>>>,
     /// The number of entries in `ack_message` at which its abandoned entries are removed.
     ack_sweep_at: AtomicUsize,
     ack_counter: AtomicI64,
-    connected: AtomicBool,
     pub(crate) parser: Parser,
     /// The socket id
     pub id: Sid,
@@ -319,11 +340,13 @@ impl<A: Adapter> Socket<A> {
             ns,
             message_handlers: RwLock::new(HashMap::new()),
             fallback_message_handler: RwLock::new(None),
-            disconnect_handler: Mutex::new(None),
+            state: RwLock::new(SocketState {
+                lifecycle: Lifecycle::Created,
+                disconnect_handler: None,
+            }),
             ack_message: Mutex::new(HashMap::new()),
             ack_sweep_at: AtomicUsize::new(ACK_SWEEP_MIN),
             ack_counter: AtomicI64::new(0),
-            connected: AtomicBool::new(false),
             parser,
             id: sid,
             #[cfg(feature = "extensions")]
@@ -463,6 +486,14 @@ impl<A: Adapter> Socket<A> {
     /// The callback will be called when the socket is disconnected from the server or the client or when the underlying connection crashes.
     /// A [`DisconnectReason`] is passed to the callback to indicate the reason for the disconnection.
     ///
+    /// The socket can be disconnected before the handler is registered, for example if the client
+    /// leaves right after its connection. In this case the handler is called immediately,
+    /// unless a disconnect handler was already called for this socket.
+    ///
+    /// A socket that never connected to its namespace is never disconnected from it:
+    /// a handler registered in a [connect middleware](crate::handler::connect#middlewares)
+    /// is not called if the connection is rejected or if the client leaves before the end of it.
+    ///
     /// # Example
     /// ```
     /// # use socketioxide::{SocketIo, socket::DisconnectReason, extract::*};
@@ -478,13 +509,31 @@ impl<A: Adapter> Socket<A> {
     ///         println!("Socket {} on ns {} disconnected, reason: {:?}", socket.id, socket.ns(), reason);
     ///     });
     /// });
-    pub fn on_disconnect<C, T>(&self, callback: C)
+    pub fn on_disconnect<C, T>(self: &Arc<Self>, callback: C)
     where
         C: DisconnectHandler<A, T> + Send + Sync + 'static,
         T: Send + Sync + 'static,
     {
         let handler = MakeErasedHandler::new_disconnect_boxed(callback);
-        self.disconnect_handler.lock().unwrap().replace(handler);
+
+        let reason = {
+            let mut state = self.state.write().unwrap();
+            match &mut state.lifecycle {
+                Lifecycle::Created | Lifecycle::Connected => {
+                    state.disconnect_handler = Some(handler);
+                    return;
+                }
+                Lifecycle::Disconnected(reason) => reason.take(),
+            }
+        };
+        let Some(reason) = reason else { return };
+
+        // The socket was closed before the registration of its handler.
+        // It is already removed from its namespace, where a new socket may have the same id:
+        // there is nothing to clean up after the handler.
+        #[cfg(feature = "tracing")]
+        tracing::trace!(?reason, sid = %self.id, "spawning late disconnect handler");
+        handler.call_with_defer(self.clone(), reason, |_| ());
     }
 
     #[doc = include_str!("../docs/operators/emit.md")]
@@ -555,8 +604,13 @@ impl<A: Adapter> Socket<A> {
     /// let (_, io) = SocketIo::new_svc();
     /// io.ns("/", async |s: SocketRef| s.on("test", handler));
     /// ```
+    ///
+    /// It does nothing if the socket is disconnected from its namespace:
+    /// it is removed from all its rooms and cannot join another one.
     pub fn join(&self, rooms: impl RoomParam) {
-        self.ns.adapter.get_local().add_all(self.id, rooms)
+        if let Some(_state) = self.rooms_guard() {
+            self.ns.adapter.get_local().add_all(self.id, rooms)
+        }
     }
 
     /// # Remove the current socket from the specified room(s).
@@ -572,13 +626,32 @@ impl<A: Adapter> Socket<A> {
     /// let (_, io) = SocketIo::new_svc();
     /// io.ns("/", async |s: SocketRef| s.on("test", handler));
     /// ```
+    ///
+    /// It does nothing if the socket is disconnected from its namespace.
     pub fn leave(&self, rooms: impl RoomParam) {
-        self.ns.adapter.get_local().del(self.id, rooms)
+        if let Some(_state) = self.rooms_guard() {
+            self.ns.adapter.get_local().del(self.id, rooms)
+        }
     }
 
     /// # Remove the current socket from all its rooms.
+    ///
+    /// It does nothing if the socket is disconnected from its namespace.
     pub fn leave_all(&self) {
-        self.ns.adapter.get_local().del_all(self.id);
+        if let Some(_state) = self.rooms_guard() {
+            self.ns.adapter.get_local().del_all(self.id);
+        }
+    }
+
+    /// Lock the state of the socket to change its rooms, unless the socket is closed.
+    ///
+    /// The rooms are stored by socket id, and a client joining the namespace again gets
+    /// a new socket with the same id: a closed socket must not change them anymore.
+    /// The socket cannot be closed while the lock is held, so the cleanup of its rooms
+    /// always comes after their last change.
+    fn rooms_guard(&self) -> Option<RwLockReadGuard<'_, SocketState<A>>> {
+        let state = self.state.read().unwrap();
+        (!matches!(state.lifecycle, Lifecycle::Disconnected(_))).then_some(state)
     }
 
     /// # Get all room names this socket is connected to.
@@ -610,7 +683,7 @@ impl<A: Adapter> Socket<A> {
     /// A socket is considered connected when it has been successfully handshaked with the server
     /// and that all [connect middlewares](crate::handler::connect#middlewares) have been executed.
     pub fn connected(&self) -> bool {
-        self.connected.load(Ordering::SeqCst)
+        matches!(self.state.read().unwrap().lifecycle, Lifecycle::Connected)
     }
 
     // Socket operators
@@ -662,7 +735,14 @@ impl<A: Adapter> Socket<A> {
     /// # Disconnect the socket from the current namespace,
     ///
     /// It will also call the disconnect handler if it is set with a [`DisconnectReason::ServerNSDisconnect`].
+    ///
+    /// It does nothing if the socket is not [`connected`](Self::connected) to the namespace.
     pub fn disconnect(self: Arc<Self>) -> Result<(), SocketError> {
+        // A socket already disconnected must not send a packet for its namespace:
+        // the client may have joined it again with a new socket.
+        if !self.connected() {
+            return Ok(());
+        }
         let res = self.send(Packet::disconnect(self.ns.path.clone()));
         if let Err(SocketError::InternalChannelFull) = res {
             return Err(SocketError::InternalChannelFull);
@@ -726,8 +806,20 @@ impl<A: Adapter> Socket<A> {
         self.esocket.closed().await;
     }
 
-    pub(crate) fn set_connected(&self, connected: bool) {
-        self.connected.store(connected, Ordering::SeqCst);
+    /// Connect the socket to its namespace by sending it the connect packet.
+    ///
+    /// The packet is sent with the state locked: the socket is connected if and only if
+    /// its connect packet is sent, whatever [`Socket::close`] does in the meantime.
+    ///
+    /// It fails with [`SocketError::Closed`] if the socket is not pending anymore.
+    pub(crate) fn connect(&self, packet: Packet) -> Result<(), SocketError> {
+        let mut state = self.state.write().unwrap();
+        if !matches!(state.lifecycle, Lifecycle::Created) {
+            return Err(SocketError::Closed);
+        }
+        self.send(packet)?;
+        state.lifecycle = Lifecycle::Connected;
+        Ok(())
     }
 
     pub(crate) fn reserve(&self) -> Result<Permit<'_>, SocketError> {
@@ -797,21 +889,50 @@ impl<A: Adapter> Socket<A> {
         }
     }
 
+    /// Close a socket which could not be connected to its namespace
+    /// and remove what its connect middlewares may have left in the namespace.
+    ///
+    /// The socket was never connected: its disconnect handler is not called.
+    pub(crate) fn cancel_connect(&self) {
+        {
+            let mut state = self.state.write().unwrap();
+            if matches!(state.lifecycle, Lifecycle::Created) {
+                state.lifecycle = Lifecycle::Disconnected(None);
+                state.disconnect_handler = None;
+            }
+        }
+        self.ns.remove_socket(self.id);
+    }
+
     /// Called when the socket is gracefully disconnected from the server or the client
     ///
     /// It maybe also close when the underlying transport is closed or failed.
+    ///
+    /// Only the first call has an effect. The disconnect handler is called if the socket was
+    /// connected, otherwise the pending connection is cancelled.
     pub(crate) fn close(self: Arc<Self>, reason: DisconnectReason) {
-        self.set_connected(false);
+        let (connected, handler) = {
+            let mut state = self.state.write().unwrap();
+            let connected = match state.lifecycle {
+                Lifecycle::Created => false,
+                Lifecycle::Connected => true,
+                Lifecycle::Disconnected(_) => return,
+            };
+            let handler = state.disconnect_handler.take();
+            // Without a handler yet, the reason is kept for the one `on_disconnect` will be given.
+            let pending_reason = (connected && handler.is_none()).then_some(reason);
+            state.lifecycle = Lifecycle::Disconnected(pending_reason);
+            (connected, handler)
+        };
 
-        let disconnect_handler = { self.disconnect_handler.lock().unwrap().take() };
+        match handler {
+            Some(handler) if connected => {
+                #[cfg(feature = "tracing")]
+                tracing::trace!(?reason, ?self.id, "spawning disconnect handler");
 
-        if let Some(handler) = disconnect_handler {
-            #[cfg(feature = "tracing")]
-            tracing::trace!(?reason, ?self.id, "spawning disconnect handler");
-
-            handler.call_with_defer(self.clone(), reason, |s| s.ns.remove_socket(s.id));
-        } else {
-            self.ns.remove_socket(self.id);
+                handler.call_with_defer(self.clone(), reason, |s| s.ns.remove_socket(s.id));
+            }
+            _ => self.ns.remove_socket(self.id),
         }
     }
 
@@ -894,7 +1015,7 @@ impl Socket<LocalAdapter> {
             Parser::default(),
         );
         s.esocket.data.io.set(io).unwrap();
-        s.set_connected(true);
+        s.state.write().unwrap().lifecycle = Lifecycle::Connected;
         s
     }
 }
@@ -902,6 +1023,7 @@ impl Socket<LocalAdapter> {
 #[cfg(test)]
 mod test {
     use super::*;
+    use tokio::sync::mpsc;
 
     #[tokio::test]
     async fn send_with_ack_error() {
@@ -926,10 +1048,39 @@ mod test {
         ));
     }
 
-    fn ack_socket() -> Arc<Socket> {
+    /// A socket connected to its namespace.
+    fn connected_socket() -> Arc<Socket> {
         let sid = Sid::new();
         let ns = Namespace::<LocalAdapter>::new_dummy([sid]);
         Socket::new_dummy(sid, ns).into()
+    }
+
+    /// A socket which is not connected yet, as in a connect middleware.
+    fn pending_socket() -> Arc<Socket> {
+        let sid = Sid::new();
+        let ns = Namespace::<LocalAdapter>::new_dummy([]);
+        let esocket = engineioxide::Socket::new_dummy(sid, Box::new(|_, _| ()));
+        Socket::new(sid, ns, esocket, Parser::default()).into()
+    }
+
+    /// Register a disconnect handler which sends the reason it is called with.
+    fn on_disconnect(socket: &Arc<Socket>) -> mpsc::UnboundedReceiver<DisconnectReason> {
+        let (tx, rx) = mpsc::unbounded_channel();
+        socket.on_disconnect(async move |reason: DisconnectReason| {
+            tx.send(reason).ok();
+        });
+        rx
+    }
+
+    /// The reason given to the disconnect handler, if it is called.
+    async fn disconnect_reason(
+        rx: &mut mpsc::UnboundedReceiver<DisconnectReason>,
+    ) -> Option<DisconnectReason> {
+        let timeout = Duration::from_millis(50);
+        tokio::time::timeout(timeout, rx.recv())
+            .await
+            .ok()
+            .flatten()
     }
 
     fn ack_packet() -> Packet {
@@ -947,7 +1098,7 @@ mod test {
     /// An ack stream dropped before the answer of the client has nothing to notify anymore.
     #[tokio::test]
     async fn abandoned_acks_do_not_accumulate() {
-        let socket = ack_socket();
+        let socket = connected_socket();
         for _ in 0..2000 {
             drop(send_with_ack(&socket).await);
         }
@@ -957,7 +1108,7 @@ mod test {
 
     #[tokio::test]
     async fn timed_out_acks_do_not_accumulate() {
-        let socket = ack_socket();
+        let socket = connected_socket();
         for _ in 0..(ACK_SWEEP_MIN * 3) {
             let rx = send_with_ack(&socket).await;
             let timeout = std::time::Duration::from_micros(1);
@@ -970,7 +1121,7 @@ mod test {
     /// The acks still waited for must survive the removal of the abandoned ones.
     #[tokio::test]
     async fn pending_acks_are_kept() {
-        let socket = ack_socket();
+        let socket = connected_socket();
         let mut pending = Vec::new();
         for _ in 0..(ACK_SWEEP_MIN * 2) {
             pending.push(send_with_ack(&socket).await);
@@ -994,12 +1145,167 @@ mod test {
     /// The cost of the removal must stay proportional to the number of sent packets.
     #[tokio::test]
     async fn many_pending_acks_do_not_trigger_a_sweep_per_packet() {
-        let socket = ack_socket();
+        let socket = connected_socket();
         let mut pending = Vec::new();
         for _ in 0..(ACK_SWEEP_MIN * 8) {
             pending.push(send_with_ack(&socket).await);
         }
         let threshold = socket.ack_sweep_at.load(Ordering::Relaxed);
         assert!(threshold >= pending.len(), "threshold: {threshold}");
+    }
+
+    #[tokio::test]
+    async fn connect_sends_the_connect_packet_once() {
+        let socket = pending_socket();
+        assert!(!socket.connected());
+
+        socket.connect(Packet::connect("/", None)).unwrap();
+        assert!(socket.connected());
+
+        let res = socket.connect(Packet::connect("/", None));
+        assert!(matches!(res, Err(SocketError::Closed)));
+    }
+
+    #[tokio::test]
+    async fn disconnect_handler_is_called_once() {
+        let socket = connected_socket();
+        let mut rx = on_disconnect(&socket);
+
+        socket.clone().close(DisconnectReason::TransportClose);
+        socket.clone().close(DisconnectReason::TransportError);
+        assert!(!socket.connected());
+        // A handler was already called: this one has nothing to be notified of.
+        let mut late_rx = on_disconnect(&socket);
+
+        let reason = disconnect_reason(&mut rx).await;
+        assert_eq!(reason, Some(DisconnectReason::TransportClose));
+        assert_eq!(disconnect_reason(&mut rx).await, None);
+        assert_eq!(disconnect_reason(&mut late_rx).await, None);
+    }
+
+    /// The client can leave before the registration of the disconnect handler,
+    /// which is done by a connect handler spawned after the connection.
+    #[tokio::test]
+    async fn late_disconnect_handler_is_called_once() {
+        let socket = connected_socket();
+        socket.clone().close(DisconnectReason::TransportClose);
+
+        let mut rx = on_disconnect(&socket);
+        let mut second_rx = on_disconnect(&socket);
+
+        let reason = disconnect_reason(&mut rx).await;
+        assert_eq!(reason, Some(DisconnectReason::TransportClose));
+        assert_eq!(disconnect_reason(&mut second_rx).await, None);
+    }
+
+    /// A socket closed before being connected was never in its namespace for the user.
+    #[tokio::test]
+    async fn pending_socket_is_not_disconnected() {
+        let socket = pending_socket();
+        let mut rx = on_disconnect(&socket);
+
+        socket.clone().close(DisconnectReason::TransportClose);
+        let mut late_rx = on_disconnect(&socket);
+        assert_eq!(disconnect_reason(&mut rx).await, None);
+        assert_eq!(disconnect_reason(&mut late_rx).await, None);
+
+        // The pending connection is cancelled.
+        let res = socket.connect(Packet::connect("/", None));
+        assert!(matches!(res, Err(SocketError::Closed)));
+        assert!(!socket.connected());
+    }
+
+    #[tokio::test]
+    async fn disconnect_does_nothing_on_a_pending_socket() {
+        let socket = pending_socket();
+        let mut rx = on_disconnect(&socket);
+
+        socket.clone().disconnect().unwrap();
+        assert_eq!(disconnect_reason(&mut rx).await, None);
+
+        // The socket can still be connected.
+        socket.connect(Packet::connect("/", None)).unwrap();
+        socket.clone().disconnect().unwrap();
+        let reason = disconnect_reason(&mut rx).await;
+        assert_eq!(reason, Some(DisconnectReason::ServerNSDisconnect));
+    }
+
+    /// A client joining a namespace again gets a new socket with the same id:
+    /// the previous socket must not remove it from the namespace.
+    #[tokio::test]
+    async fn closed_socket_does_not_remove_its_successor() {
+        let sid = Sid::new();
+        let config = crate::SocketIoConfig::default();
+        let ns = Namespace::<LocalAdapter>::new("/".into(), async || (), &(), &config);
+        let esocket = engineioxide::Socket::new_dummy(sid, Box::new(|_, _| ()));
+
+        assert!(ns.clone().connect(sid, esocket.clone(), None).await.is_ok());
+        let first = ns.get_socket(sid).unwrap();
+        first.clone().close(DisconnectReason::ClientNSDisconnect);
+        assert!(ns.get_socket(sid).is_err());
+
+        assert!(ns.clone().connect(sid, esocket, None).await.is_ok());
+        let second = ns.get_socket(sid).unwrap();
+        assert!(!Arc::ptr_eq(&first, &second));
+
+        let mut rx = on_disconnect(&first);
+        let reason = disconnect_reason(&mut rx).await;
+        assert_eq!(reason, Some(DisconnectReason::ClientNSDisconnect));
+        first.clone().disconnect().unwrap();
+        first.clone().close(DisconnectReason::TransportClose);
+        tokio::task::yield_now().await;
+
+        assert!(Arc::ptr_eq(&second, &ns.get_socket(sid).unwrap()));
+        assert!(second.connected());
+
+        // The rooms are stored by socket id.
+        second.join("room1");
+        first.join("room2");
+        first.leave("room1");
+        first.leave_all();
+        assert_eq!(second.rooms(), ["room1"]);
+    }
+
+    /// A closed socket is removed from its rooms and cannot join another one.
+    #[tokio::test]
+    async fn closed_socket_cannot_change_rooms() {
+        let socket = connected_socket();
+        socket.join("room1");
+        assert_eq!(socket.rooms(), ["room1"]);
+
+        socket.clone().close(DisconnectReason::TransportClose);
+        socket.join("room2");
+        assert!(socket.rooms().is_empty());
+    }
+
+    /// A socket can join rooms in its connect middlewares, before being connected.
+    #[tokio::test]
+    async fn pending_socket_can_change_rooms() {
+        let socket = pending_socket();
+        socket.join(["room1", "room2"]);
+        socket.leave("room2");
+        assert_eq!(socket.rooms(), ["room1"]);
+
+        socket.leave_all();
+        assert!(socket.rooms().is_empty());
+    }
+
+    /// The rooms are still available in the disconnect handler, where they cannot change
+    /// anymore, and they are cleaned up after it.
+    #[tokio::test]
+    async fn rooms_in_disconnect_handler() {
+        let socket = connected_socket();
+        socket.join("room1");
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        socket.on_disconnect(async move |s: crate::extract::SocketRef| {
+            s.leave_all();
+            s.join("room2");
+            tx.send(s.rooms()).ok();
+        });
+
+        socket.clone().close(DisconnectReason::TransportClose);
+        assert_eq!(rx.recv().await.unwrap(), ["room1"]);
+        tokio::task::yield_now().await;
+        assert!(socket.rooms().is_empty());
     }
 }

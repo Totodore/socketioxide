@@ -5,7 +5,7 @@ use std::sync::Arc;
 use crate::{
     SendError, SocketError, SocketIo,
     adapter::{Adapter, LocalAdapter},
-    handler::{FromConnectParts, FromDisconnectParts, FromMessageParts},
+    handler::{DisconnectHandler, FromConnectParts, FromDisconnectParts, FromMessageParts},
     socket::{DisconnectReason, Socket},
 };
 use serde::Serialize;
@@ -73,6 +73,18 @@ impl<A: Adapter> SocketRef<A> {
     #[inline(always)]
     pub fn disconnect(self) -> Result<(), SocketError> {
         self.0.disconnect()
+    }
+
+    /// Register a [`DisconnectHandler`] for this socket.
+    ///
+    /// See [`Socket::on_disconnect`] for more details.
+    #[inline(always)]
+    pub fn on_disconnect<C, T>(&self, callback: C)
+    where
+        C: DisconnectHandler<A, T> + Send + Sync + 'static,
+        T: Send + Sync + 'static,
+    {
+        self.0.on_disconnect(callback)
     }
 }
 impl<A: Adapter> fmt::Debug for SocketRef<A> {

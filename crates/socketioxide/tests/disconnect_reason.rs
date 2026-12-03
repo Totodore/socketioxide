@@ -11,7 +11,9 @@
 use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
-use socketioxide::{SocketIo, extract::SocketRef, socket::DisconnectReason};
+use socketioxide::{
+    SocketIo, extract::SocketRef, handler::ConnectHandler, socket::DisconnectReason,
+};
 use socketioxide_core::adapter::Room;
 use tokio::sync::mpsc;
 
@@ -366,4 +368,84 @@ pub async fn server_http_closing() {
             "{\"code\":\"1\",\"message\":\"Session ID unknown\"}"
         );
     }
+}
+
+/// The connect handler is spawned after the connection: the client can leave before the
+/// registration of the disconnect handler, which must still be called.
+#[tokio::test]
+pub async fn disconnect_handler_registered_after_disconnection() {
+    let (svc, io) = create_server().await;
+    let (tx, mut rx) = mpsc::channel::<SocketRef>(1);
+    io.ns("/", async move |s: SocketRef| tx.try_send(s).unwrap());
+
+    let mut stream = create_ws_connection(&svc).await;
+    let s = rx.try_recv().expect("the socket should be connected");
+    stream.send(Message::Text("1".into())).await.unwrap();
+    tokio::time::timeout(Duration::from_millis(100), async {
+        while s.connected() {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("timeout waiting for the disconnection");
+
+    let (tx, mut rx) = mpsc::channel::<DisconnectReason>(1);
+    s.on_disconnect(async move |r: DisconnectReason| tx.try_send(r).unwrap());
+
+    let data = tokio::time::timeout(Duration::from_millis(100), rx.recv())
+        .await
+        .expect("timeout waiting for DisconnectReason::TransportClose")
+        .unwrap();
+
+    assert_eq!(data, DisconnectReason::TransportClose);
+}
+
+/// A disconnect handler registered in a connect middleware is called
+/// when the socket leaves the namespace it was connected to.
+#[tokio::test]
+pub async fn disconnect_handler_in_middleware() {
+    let (svc, io) = create_server().await;
+    let (tx, mut rx) = mpsc::channel::<&'static str>(2);
+
+    let middleware = {
+        let tx = tx.clone();
+        async move |s: SocketRef| {
+            s.on_disconnect(async move || tx.try_send("disconnect").unwrap());
+            Ok::<(), &'static str>(())
+        }
+    };
+    let handler = async move || tx.try_send("connect").unwrap();
+    io.ns("/", handler.with(middleware));
+
+    let mut stream = create_ws_connection(&svc).await;
+    assert_eq!(rx.try_recv(), Ok("connect"));
+
+    stream.send(Message::Text("1".into())).await.unwrap();
+    let event = tokio::time::timeout(Duration::from_millis(100), rx.recv())
+        .await
+        .expect("timeout waiting for the disconnect handler");
+    assert_eq!(event, Some("disconnect"));
+}
+
+/// A socket rejected by a connect middleware never connected to the namespace:
+/// its disconnect handler is not called.
+#[tokio::test]
+pub async fn disconnect_handler_in_rejecting_middleware() {
+    let (svc, io) = create_server().await;
+    let (tx, mut rx) = mpsc::channel::<&'static str>(2);
+
+    let middleware = {
+        let tx = tx.clone();
+        async move |s: SocketRef| {
+            s.on_disconnect(async move || tx.try_send("disconnect").unwrap());
+            Err::<(), _>("rejected")
+        }
+    };
+    let handler = async move || tx.try_send("connect").unwrap();
+    io.ns("/", handler.with(middleware));
+
+    let mut stream = create_ws_connection(&svc).await;
+    stream.send(Message::Text("1".into())).await.unwrap();
+    let event = tokio::time::timeout(Duration::from_millis(100), rx.recv()).await;
+    assert!(!matches!(event, Ok(Some(_))), "unexpected call: {event:?}");
 }
