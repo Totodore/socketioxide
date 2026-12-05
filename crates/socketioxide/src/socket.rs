@@ -640,11 +640,8 @@ impl<A: Adapter> Socket<A> {
     /// Inside a [connect middleware](crate::handler::connect#middlewares),
     /// this lets slow work (an auth lookup, say) be abandoned as soon as the client leaves.
     ///
-    /// This is about the connection and not about the socket.io namespace:
-    /// the future does not resolve when the socket is only [disconnected](Self::disconnect)
-    /// from its namespace, it gives no [`DisconnectReason`] and it resolves before the
-    /// disconnect handler is called. To be notified of the disconnection of the socket
-    /// with its reason, use [`on_disconnect`](Self::on_disconnect).
+    /// The future returned won't be resolved if the socket is simply _disconnected_ from its namespace.
+    /// Use [`on_disconnect`](Socket::on_disconnect) for this purpose.
     ///
     /// # Example
     /// ```
