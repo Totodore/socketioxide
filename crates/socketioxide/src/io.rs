@@ -207,10 +207,7 @@ impl<A: Adapter> SocketIoBuilder<A> {
     /// The maximum size of a payload in bytes.
     /// If a payload is bigger than this value the `emit()` method will return an error.
     ///
-    /// It also applies to incoming websocket messages unless
-    /// [`ws_max_message_size`](Self::ws_max_message_size) is set.
-    ///
-    /// Defaults to 100 kb.
+    /// Defaults to 1MB.
     #[inline]
     pub fn max_payload(mut self, max_payload: u64) -> Self {
         self.engine_config_builder = self.engine_config_builder.max_payload(max_payload);
@@ -231,9 +228,13 @@ impl<A: Adapter> SocketIoBuilder<A> {
     }
 
     /// The maximum size of an incoming websocket message.
+    /// A client can make the server buffer and parse this amount of data per message.
     ///
-    /// Defaults to [`max_payload`](Self::max_payload). Setting a higher value allows a client
-    /// to make the server buffer and parse this amount of data per message.
+    /// It is independent of [`max_payload`](Self::max_payload), which only applies to http requests.
+    /// A message is usually sent as a single frame, so you should set
+    /// [`ws_max_frame_size`](Self::ws_max_frame_size) to the same value.
+    ///
+    /// Defaults to 1MB.
     pub fn ws_max_message_size(mut self, ws_max_message_size: usize) -> Self {
         self.engine_config_builder = self
             .engine_config_builder
@@ -244,9 +245,10 @@ impl<A: Adapter> SocketIoBuilder<A> {
     /// The maximum size of a single incoming websocket frame.
     /// The limit is for frame payload NOT including the frame header.
     ///
-    /// Defaults to [`ws_max_message_size`](Self::ws_max_message_size). A frame is fully buffered
-    /// before its size is added to the size of the current message, so this limit should not be
-    /// greater than `ws_max_message_size`.
+    /// A frame is fully buffered before its size is added to the size of the current message,
+    /// so this limit should not be greater than [`ws_max_message_size`](Self::ws_max_message_size).
+    ///
+    /// Defaults to 1MB.
     pub fn ws_max_frame_size(mut self, ws_max_frame_size: usize) -> Self {
         self.engine_config_builder = self
             .engine_config_builder

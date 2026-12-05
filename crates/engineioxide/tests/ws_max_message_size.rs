@@ -1,5 +1,5 @@
-//! The websocket inbound limits must follow [`EngineIoConfig::max_payload`] unless they are
-//! explicitly configured. Otherwise a websocket client can bypass the limit applied to polling.
+//! Incoming websocket messages are limited by [`EngineIoConfig::ws_max_message_size`] and
+//! [`EngineIoConfig::ws_max_frame_size`], independently of [`EngineIoConfig::max_payload`].
 
 use std::{sync::Arc, time::Duration};
 
@@ -103,35 +103,22 @@ impl Server {
 }
 
 #[tokio::test]
-async fn default_limit_is_max_payload() {
+async fn default_limit_is_1mb() {
     let config = EngineIoConfig::default();
-    assert_eq!(config.max_payload, 100_000);
 
     let mut server = create_server(config.clone()).await;
-    server.conn.send(message(100_000)).await.unwrap();
-    server.assert_received(100_000).await;
+    server.conn.send(message(1_000_000)).await.unwrap();
+    server.assert_received(1_000_000).await;
 
     let mut server = create_server(config).await;
-    server.conn.send(message(100_001)).await.unwrap();
-    server.assert_rejected().await;
-}
-
-#[tokio::test]
-async fn builder_limit_follows_max_payload() {
-    let config = EngineIoConfig::builder().max_payload(1_000).build();
-    let mut server = create_server(config.clone()).await;
-    server.conn.send(message(1_000)).await.unwrap();
-    server.assert_received(1_000).await;
-
-    let mut server = create_server(config).await;
-    server.conn.send(message(1_001)).await.unwrap();
+    server.conn.send(message(1_000_001)).await.unwrap();
     server.assert_rejected().await;
 }
 
 #[tokio::test]
 async fn binary_message_over_limit_is_rejected() {
     let mut server = create_server(EngineIoConfig::default()).await;
-    let data = Bytes::from(vec![0u8; 100_001]);
+    let data = Bytes::from(vec![0u8; 1_000_001]);
     server.conn.send(Message::binary(data)).await.unwrap();
     server.assert_rejected().await;
 }
@@ -140,7 +127,7 @@ async fn binary_message_over_limit_is_rejected() {
 #[tokio::test]
 async fn fragmented_message_over_limit_is_rejected() {
     let mut server = create_server(EngineIoConfig::default()).await;
-    let chunk = "a".repeat(60_000);
+    let chunk = "a".repeat(600_000);
 
     let first = Frame::message(
         format!("4{chunk}").into_bytes(),
@@ -153,14 +140,33 @@ async fn fragmented_message_over_limit_is_rejected() {
     server.assert_rejected().await;
 }
 
+/// The message is within the message limit, but its only frame is over the frame limit.
 #[tokio::test]
-async fn explicit_ws_limit_overrides_max_payload() {
-    // A config with a websocket transport more permissive than the polling one
-    // is still possible, and the order of the builder calls must not matter.
+async fn frame_over_limit_is_rejected() {
+    let config = EngineIoConfig::builder().ws_max_frame_size(1_000).build();
+    let mut server = create_server(config).await;
+    server.conn.send(message(1_001)).await.unwrap();
+    server.assert_rejected().await;
+}
+
+#[tokio::test]
+async fn configured_limit_is_applied() {
     let config = EngineIoConfig::builder()
-        .ws_max_message_size(200_000)
-        .max_payload(1_000)
+        .ws_max_message_size(1_000)
+        .ws_max_frame_size(1_000)
         .build();
+    let mut server = create_server(config.clone()).await;
+    server.conn.send(message(1_000)).await.unwrap();
+    server.assert_received(1_000).await;
+
+    let mut server = create_server(config).await;
+    server.conn.send(message(1_001)).await.unwrap();
+    server.assert_rejected().await;
+}
+
+#[tokio::test]
+async fn max_payload_does_not_apply_to_websocket() {
+    let config = EngineIoConfig::builder().max_payload(1_000).build();
     let mut server = create_server(config).await;
     server.conn.send(message(150_000)).await.unwrap();
     server.assert_received(150_000).await;

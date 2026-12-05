@@ -61,7 +61,7 @@ pub struct EngineIoConfig {
     pub max_buffer_size: usize,
 
     /// The maximum number of bytes that can be received per http request.
-    /// Defaults to 100KB.
+    /// Defaults to 1MB.
     pub max_payload: u64,
 
     /// The size of the read buffer for the websocket transport.
@@ -72,11 +72,11 @@ pub struct EngineIoConfig {
     pub ws_read_buffer_size: usize,
 
     /// The maximum size of an incoming websocket message.
+    /// A client can make the server buffer and parse this amount of data per message.
     ///
-    /// Defaults to 100KB, like [`max_payload`](Self::max_payload).
-    /// The [`EngineIoConfigBuilder`] sets it to the configured `max_payload` unless
-    /// [`EngineIoConfigBuilder::ws_max_message_size`] is called.
-    /// If you build this struct by hand, you should keep the two values in sync.
+    /// It is independent of [`max_payload`](Self::max_payload), which only applies to http requests.
+    ///
+    /// Defaults to 1MB.
     pub ws_max_message_size: usize,
 
     /// The maximum size of a single incoming websocket frame.
@@ -85,17 +85,13 @@ pub struct EngineIoConfig {
     /// A frame is fully buffered before its size is added to the size of the current message,
     /// so this limit should not be greater than [`ws_max_message_size`](Self::ws_max_message_size).
     ///
-    /// Defaults to 100KB. The [`EngineIoConfigBuilder`] sets it to the configured
-    /// `ws_max_message_size` unless [`EngineIoConfigBuilder::ws_max_frame_size`] is called.
+    /// Defaults to 1MB.
     pub ws_max_frame_size: usize,
 
     /// Allowed transports on this server
     /// It is represented as a bitfield to allow to combine any number of transports easily
     pub transports: u8,
 }
-
-/// 100KB
-const DEFAULT_MAX_PAYLOAD: u64 = 100_000;
 
 impl Default for EngineIoConfig {
     fn default() -> Self {
@@ -105,10 +101,10 @@ impl Default for EngineIoConfig {
             ping_timeout: Duration::from_millis(20000),
             upgrade_timeout: Duration::from_millis(10000),
             max_buffer_size: 128,
-            max_payload: DEFAULT_MAX_PAYLOAD,
+            max_payload: 1_000_000, // 1MB
             ws_read_buffer_size: 4096,
-            ws_max_message_size: DEFAULT_MAX_PAYLOAD as usize,
-            ws_max_frame_size: DEFAULT_MAX_PAYLOAD as usize,
+            ws_max_message_size: 1_000_000, // 1MB
+            ws_max_frame_size: 1_000_000,   // 1MB
             transports: TransportType::Polling as u8 | TransportType::Websocket as u8,
         }
     }
@@ -130,8 +126,6 @@ impl EngineIoConfig {
 /// Builder for [`EngineIoConfig`]
 pub struct EngineIoConfigBuilder {
     config: EngineIoConfig,
-    ws_max_message_size_set: bool,
-    ws_max_frame_size_set: bool,
 }
 
 impl EngineIoConfigBuilder {
@@ -139,8 +133,6 @@ impl EngineIoConfigBuilder {
     pub fn new() -> Self {
         Self {
             config: EngineIoConfig::default(),
-            ws_max_message_size_set: false,
-            ws_max_frame_size_set: false,
         }
     }
 
@@ -216,10 +208,7 @@ impl EngineIoConfigBuilder {
     }
 
     /// The maximum number of bytes that can be received per http request.
-    /// Defaults to 100kb.
-    ///
-    /// It also applies to incoming websocket messages unless
-    /// [`ws_max_message_size`](Self::ws_max_message_size) is set.
+    /// Defaults to 1MB.
     pub fn max_payload(mut self, max_payload: u64) -> Self {
         self.config.max_payload = max_payload;
         self
@@ -236,24 +225,27 @@ impl EngineIoConfigBuilder {
     }
 
     /// The maximum size of an incoming websocket message.
+    /// A client can make the server buffer and parse this amount of data per message.
     ///
-    /// Defaults to [`max_payload`](Self::max_payload). Setting a higher value allows a client
-    /// to make the server buffer and parse this amount of data per message.
+    /// It is independent of [`max_payload`](Self::max_payload), which only applies to http requests.
+    /// A message is usually sent as a single frame, so you should set
+    /// [`ws_max_frame_size`](Self::ws_max_frame_size) to the same value.
+    ///
+    /// Defaults to 1MB.
     pub fn ws_max_message_size(mut self, ws_max_message_size: usize) -> Self {
         self.config.ws_max_message_size = ws_max_message_size;
-        self.ws_max_message_size_set = true;
         self
     }
 
     /// The maximum size of a single incoming websocket frame.
     /// The limit is for frame payload NOT including the frame header.
     ///
-    /// Defaults to [`ws_max_message_size`](Self::ws_max_message_size). A frame is fully buffered
-    /// before its size is added to the size of the current message, so this limit should not be
-    /// greater than `ws_max_message_size`.
+    /// A frame is fully buffered before its size is added to the size of the current message,
+    /// so this limit should not be greater than [`ws_max_message_size`](Self::ws_max_message_size).
+    ///
+    /// Defaults to 1MB.
     pub fn ws_max_frame_size(mut self, ws_max_frame_size: usize) -> Self {
         self.config.ws_max_frame_size = ws_max_frame_size;
-        self.ws_max_frame_size_set = true;
         self
     }
 
@@ -273,14 +265,7 @@ impl EngineIoConfigBuilder {
     }
 
     /// Build the config
-    pub fn build(mut self) -> EngineIoConfig {
-        if !self.ws_max_message_size_set {
-            self.config.ws_max_message_size =
-                usize::try_from(self.config.max_payload).unwrap_or(usize::MAX);
-        }
-        if !self.ws_max_frame_size_set {
-            self.config.ws_max_frame_size = self.config.ws_max_message_size;
-        }
+    pub fn build(self) -> EngineIoConfig {
         self.config
     }
 }
@@ -312,44 +297,5 @@ mod tests {
             .build();
         assert!(conf.allowed_transport(TransportType::Polling));
         assert!(conf.allowed_transport(TransportType::Websocket));
-    }
-
-    #[test]
-    fn default_ws_limits_match_max_payload() {
-        let config = EngineIoConfig::default();
-        assert_eq!(config.ws_max_message_size as u64, config.max_payload);
-        assert_eq!(config.ws_max_frame_size as u64, config.max_payload);
-
-        let config = EngineIoConfig::builder().build();
-        assert_eq!(config.ws_max_message_size as u64, config.max_payload);
-        assert_eq!(config.ws_max_frame_size as u64, config.max_payload);
-    }
-
-    #[test]
-    fn ws_limits_follow_max_payload() {
-        let config = EngineIoConfig::builder().max_payload(1_000_000).build();
-        assert_eq!(config.ws_max_message_size, 1_000_000);
-        assert_eq!(config.ws_max_frame_size, 1_000_000);
-    }
-
-    #[test]
-    fn ws_frame_limit_follows_ws_message_limit() {
-        let config = EngineIoConfig::builder()
-            .ws_max_message_size(5_000)
-            .max_payload(1_000)
-            .build();
-        assert_eq!(config.max_payload, 1_000);
-        assert_eq!(config.ws_max_message_size, 5_000);
-        assert_eq!(config.ws_max_frame_size, 5_000);
-    }
-
-    #[test]
-    fn explicit_ws_frame_limit_is_kept() {
-        let config = EngineIoConfig::builder()
-            .ws_max_frame_size(2_000)
-            .max_payload(1_000)
-            .build();
-        assert_eq!(config.ws_max_message_size, 1_000);
-        assert_eq!(config.ws_max_frame_size, 2_000);
     }
 }
