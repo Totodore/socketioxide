@@ -317,8 +317,8 @@ struct SocketState<A: Adapter> {
 ///   socket given to your [connect middlewares](crate::handler::connect#middlewares).
 ///   You can make it join rooms and register its message and disconnect handlers,
 ///   but you cannot send it anything: [`emit`](Self::emit) fails with [`SocketError::Closed`].
-///   If a middleware rejects the connection, the socket is disconnected without ever being
-///   connected: its disconnect handler is never called and it is removed from its rooms.
+///   If a middleware rejects the connection, the socket never gets connected
+///   and its disconnect handler is never called.
 /// * **Connected**: all the middlewares accepted the connection and the client was notified of it.
 ///   This is the state of the socket given to your [connect handler](crate::handler::connect)
 ///   and [message handlers](crate::handler::message). You can send and receive events.
@@ -981,7 +981,6 @@ impl<A: Adapter> Socket<A> {
     }
 
     /// Disconnect a socket which could not be connected to its namespace
-    /// and remove what its connect middlewares may have left in the namespace.
     ///
     /// The socket was never connected: its disconnect handler is not called.
     pub(crate) fn cancel_connect(&self) {
