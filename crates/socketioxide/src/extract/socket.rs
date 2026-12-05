@@ -124,8 +124,7 @@ impl<A: Adapter> AckSender<A> {
             let permit = match self.socket.reserve() {
                 Ok(permit) => permit,
                 Err(e) => {
-                    #[cfg(feature = "tracing")]
-                    tracing::debug!("sending error during emit message: {e:?}");
+                    tracing::debug!(sid = %self.socket.id, ?e, "sending error during ack message");
                     return Err(SendError::Socket(e));
                 }
             };

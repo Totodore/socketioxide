@@ -40,7 +40,7 @@ impl MongoDbDriver {
             }
             #[cfg(feature = "ttl-index")]
             MessageExpirationStrategy::TtlIndex(ttl) => {
-                tracing::debug!(?ttl, "configuring TTL index as an expiration strategy");
+                tracing::debug!(?ttl, "configuring ttl index as an expiration strategy");
                 let options = mongodb::options::IndexOptions::builder()
                     .expire_after(*ttl)
                     .background(true)

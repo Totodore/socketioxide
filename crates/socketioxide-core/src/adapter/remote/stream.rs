@@ -148,7 +148,7 @@ where
                         node_id: uid,
                         r#type: ResponseType::BroadcastAckCount(count),
                     }) if *projection.serv_cnt > 0 => {
-                        tracing::trace!(?uid, "receiving broadcast ack count {count}");
+                        tracing::trace!(?uid, count, "receiving broadcast ack count");
                         *projection.ack_cnt += count;
                         *projection.total_ack_cnt += count as usize;
                         *projection.serv_cnt -= 1;
@@ -157,7 +157,7 @@ where
                         node_id: uid,
                         r#type: ResponseType::BroadcastAck((sid, res)),
                     }) if *projection.ack_cnt > 0 => {
-                        tracing::trace!(?uid, "receiving broadcast ack {sid} {:?}", res);
+                        tracing::trace!(%sid, ?uid, ?res, "receiving broadcast ack");
                         *projection.ack_cnt -= 1;
                         return Poll::Ready(Some((sid, res)));
                     }
@@ -165,7 +165,7 @@ where
                         tracing::warn!(?uid, "unexpected response type");
                     }
                     Err(e) => {
-                        tracing::warn!("error decoding ack response: {e}");
+                        tracing::warn!(%e, "error decoding ack response");
                     }
                 },
             }

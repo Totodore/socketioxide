@@ -29,12 +29,11 @@ itoa = { workspace = true, optional = true }
 memchr = { version = "2.7", optional = true }
 
 # Tracing
-tracing = { workspace = true, optional = true }
+tracing.workspace = true
 
 
 [features]
 v3 = ["dep:memchr", "dep:itoa"]
-tracing = ["dep:tracing"]
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["macros", "rt", "time", "sync"] }

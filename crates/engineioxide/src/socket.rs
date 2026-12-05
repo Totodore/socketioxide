@@ -285,8 +285,7 @@ where
 
     /// Sends a packet to the connection.
     pub(crate) fn send(&self, packet: Packet) -> Result<(), TrySendError<Packet>> {
-        #[cfg(feature = "tracing")]
-        tracing::debug!(?packet, "sending packet");
+        tracing::debug!(sid = %self.id, ?packet, "sending packet");
 
         self.internal_tx
             .try_send(smallvec![packet])
@@ -313,19 +312,18 @@ where
     /// Keep a handle to the job so that it can be aborted when the socket is closed
     pub(crate) fn spawn_heartbeat(self: Arc<Self>, interval: Duration, timeout: Duration) {
         let cancellation_token = self.cancellation_token.clone();
+        let sid = self.id;
 
         tokio::spawn(
             cancellation_token
                 .run_until_cancelled_owned(async move {
-                    if let Err(_e) = self.heartbeat_job(interval, timeout).await {
+                    if let Err(e) = self.heartbeat_job(interval, timeout).await {
                         self.close(DisconnectReason::HeartbeatTimeout);
-                        #[cfg(feature = "tracing")]
-                        tracing::debug!(id = ?self.id, "heartbeat error: {_e}");
+                        tracing::debug!(sid = %self.id, %e, "heartbeat error");
                     }
                 })
-                .inspect(|_v| {
-                    #[cfg(feature = "tracing")]
-                    tracing::debug!(aborted = _v.is_none(), "heartbeat job completed");
+                .inspect(move |v| {
+                    tracing::debug!(%sid, aborted = v.is_none(), "heartbeat job completed");
                 }),
         );
     }
@@ -358,8 +356,7 @@ where
             .try_lock()
             .expect("Pong rx should be locked only once");
 
-        #[cfg(feature = "tracing")]
-        tracing::debug!(sid = ?self.id, "heartbeat sender routine started");
+        tracing::debug!(sid = %self.id, "heartbeat sender routine started");
 
         let mut interval_tick = tokio::time::interval(interval);
         interval_tick.tick().await;
@@ -372,23 +369,20 @@ where
                 continue;
             }
 
-            #[cfg(feature = "tracing")]
-            tracing::trace!(sid = ?self.id, "emitting ping");
+            tracing::trace!(sid = %self.id, "emitting ping");
 
             self.internal_tx
                 .try_send(smallvec![Packet::Ping])
                 .map_err(|_| Error::HeartbeatTimeout)?;
 
-            #[cfg(feature = "tracing")]
-            tracing::trace!(sid = ?self.id, "waiting for pong");
+            tracing::trace!(sid = %self.id, "waiting for pong");
 
             tokio::time::timeout(timeout, heartbeat_rx.recv())
                 .await
                 .map_err(|_| Error::HeartbeatTimeout)?
                 .ok_or(Error::HeartbeatTimeout)?;
 
-            #[cfg(feature = "tracing")]
-            tracing::trace!(sid = ?self.id, "pong received");
+            tracing::trace!(sid = %self.id, "pong received");
 
             interval_tick.tick().await;
         }
@@ -401,8 +395,7 @@ where
             .try_lock()
             .expect("Pong rx should be locked only once");
 
-        #[cfg(feature = "tracing")]
-        tracing::debug!(sid = ?self.id, "heartbeat receiver routine started");
+        tracing::debug!(sid = %self.id, "heartbeat receiver routine started");
 
         loop {
             tokio::time::timeout(interval + timeout, heartbeat_rx.recv())
@@ -410,8 +403,7 @@ where
                 .map_err(|_| Error::HeartbeatTimeout)?
                 .ok_or(Error::HeartbeatTimeout)?;
 
-            #[cfg(feature = "tracing")]
-            tracing::trace!(sid = ?self.id, "ping received, sending pong");
+            tracing::trace!(sid = %self.id, "ping received, sending pong");
             self.internal_tx
                 .try_send(smallvec![Packet::Pong])
                 .map_err(|_| Error::HeartbeatTimeout)?;
@@ -467,7 +459,7 @@ where
 
     /// Immediately closes the socket and the underlying connection.
     /// The socket will be removed from the `Engine` and the [`Handler`](crate::handler::EngineIoHandler) will be notified.
-    #[cfg_attr(feature = "tracing", tracing::instrument(skip(self)))]
+    #[tracing::instrument(skip(self), fields(sid = %self.id))]
     pub fn close(&self, reason: DisconnectReason) {
         // Try to send a close packet is the connection is still operational.
         self.send(Packet::Close).ok();
@@ -578,8 +570,7 @@ where
     D: Default + Send + Sync + 'static,
 {
     fn drop(&mut self) {
-        #[cfg(feature = "tracing")]
-        tracing::debug!("[sid={}] dropping socket", self.id);
+        tracing::debug!(sid = %self.id, "dropping socket");
     }
 }
 
@@ -596,9 +587,8 @@ where
     ) -> Arc<Socket<D>> {
         let (s, mut rx) = Socket::new_dummy_piped(sid, close_fn, 1024);
         tokio::spawn(async move {
-            while let Some(_el) = rx.recv().await {
-                #[cfg(feature = "tracing")]
-                tracing::debug!(?sid, ?_el, "emitting eio msg");
+            while let Some(el) = rx.recv().await {
+                tracing::debug!(%sid, ?el, "emitting eio msg");
             }
         });
         s

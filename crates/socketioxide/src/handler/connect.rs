@@ -312,7 +312,7 @@ where
     H: ConnectHandler<A, T> + Send + Sync + 'static,
     T: Send + Sync + 'static,
 {
-    #[cfg_attr(feature = "tracing", tracing::instrument(level = "trace", skip(self, s), fields(id = ?s.id)))]
+    #[tracing::instrument(level = "trace", skip(self, s), fields(sid = %s.id))]
     fn call(&self, s: Arc<Socket<A>>, auth: Option<Value>) {
         self.handler.call(s, auth);
     }
@@ -440,9 +440,8 @@ macro_rules! impl_handler_async {
                 $(
                     let $ty = match $ty::from_connect_parts(&s, &auth) {
                         Ok(v) => v,
-                        Err(_e) => {
-                            #[cfg(feature = "tracing")]
-                            tracing::error!("Error while extracting data: {}", _e);
+                        Err(e) => {
+                            tracing::error!(sid = %s.id, %e, "error while extracting data");
                             return;
                         },
                     };
@@ -494,8 +493,7 @@ macro_rules! impl_middleware_async {
                     let $ty = match $ty::from_connect_parts(&s, auth) {
                         Ok(v) => v,
                         Err(e) => {
-                            #[cfg(feature = "tracing")]
-                            tracing::error!("Error while extracting data: {}", e);
+                            tracing::error!(sid = %s.id, %e, "error while extracting data");
                             return Err(Box::new(e) as _);
                         },
                     };
@@ -503,8 +501,7 @@ macro_rules! impl_middleware_async {
 
                 let res = (self.clone())($($ty,)*).await;
                 if let Err(e) = res {
-                    #[cfg(feature = "tracing")]
-                    tracing::trace!("middleware returned error: {}", e);
+                    tracing::trace!(sid = %s.id, %e, "middleware returned error");
                     Err(Box::new(e) as _)
                 } else {
                     Ok(())

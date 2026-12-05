@@ -12,7 +12,6 @@ publish = false
 
 [dependencies]
 socketioxide = { path = "../../crates/socketioxide", default-features = false, features = [
-    "tracing",
     "msgpack",
 ] }
 socketioxide-redis = { path = "../../crates/socketioxide-redis", features = [
