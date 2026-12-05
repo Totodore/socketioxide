@@ -303,6 +303,11 @@ pin_project! {
 }
 
 impl<S: PollingSvc> PollingTransport<S> {
+    /// The engine.io session id of this transport.
+    pub(crate) fn sid(&self) -> Sid {
+        self.sid
+    }
+
     pub async fn connect(
         mut svc: S,
         config: &EngineIoClientConfig,
@@ -338,7 +343,7 @@ impl<S: PollingSvc> PollingTransport<S> {
                     base_uri: config.uri.clone(),
                 };
 
-                tracing::debug!(?transport, ?open, "polling transport intialized");
+                tracing::debug!(sid = %open.sid, ?transport, ?open, "polling transport initialized");
                 Ok((transport, open))
             }
             _ => Err(PollingError::Packet(PacketParseError::InvalidPacketType(
@@ -444,7 +449,7 @@ impl<S: PollingSvc> PollingTransport<S> {
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<Packet, PollingError<S>>>> {
-        tracing::trace!(poll_state = ?self.poll_state, "polling");
+        tracing::trace!(sid = %self.sid, poll_state = ?self.poll_state, "polling");
 
         let mut proj = self.as_mut().project().poll_state.project();
         match proj {
@@ -501,7 +506,7 @@ impl<S: PollingSvc> PollingTransport<S> {
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
     ) -> Poll<Result<(), PollingError<S>>> {
-        tracing::trace!(post_state = ?self.post_state, "flushing");
+        tracing::trace!(sid = %self.sid, post_state = ?self.post_state, "flushing");
         let proj = self.as_mut().project().post_state.project();
 
         match proj {
@@ -602,7 +607,7 @@ impl<S: PollingSvc> Sink<Packet> for PollingTransport<S> {
     }
 
     fn start_send(mut self: Pin<&mut Self>, item: Packet) -> Result<(), Self::Error> {
-        tracing::trace!(post_state = ?self.post_state, "sending packet");
+        tracing::trace!(sid = %self.sid, post_state = ?self.post_state, "sending packet");
         if self.close_state != ClosingState::Open {
             return Err(PollingError::Closed);
         }
@@ -616,7 +621,9 @@ impl<S: PollingSvc> Sink<Packet> for PollingTransport<S> {
                 if is_batch_overflowed(payload, packet_size, max_payload) =>
             {
                 tracing::debug!(
-                    "pending buffer would exceed {max_payload} bytes, \
+                    sid = %proj.sid,
+                    max_payload,
+                    "pending buffer would exceed max payload, \
                         sending the current payload, current packet is deferred to the next batch"
                 );
                 let body = std::mem::take(payload);
@@ -640,7 +647,9 @@ impl<S: PollingSvc> Sink<Packet> for PollingTransport<S> {
                     "start_send called while the sink is not ready"
                 );
                 tracing::debug!(
-                    "queued batch would exceed {max_payload} bytes, \
+                    sid = %proj.sid,
+                    max_payload,
+                    "queued batch would exceed max payload, \
                         current packet is held back for the next batch"
                 );
                 *overflow = Some(item.into());

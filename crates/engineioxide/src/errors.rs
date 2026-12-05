@@ -65,9 +65,8 @@ impl<B> From<Error> for Response<ResponseBody<B>> {
                 conn_err_resp("{\"code\":\"3\",\"message\":\"Bad request\"}")
             }
 
-            _e => {
-                #[cfg(feature = "tracing")]
-                tracing::debug!("uncaught error {_e:?}");
+            e => {
+                tracing::debug!(?e, "uncaught error");
                 Response::builder()
                     .status(StatusCode::INTERNAL_SERVER_ERROR)
                     .body(ResponseBody::empty_response())

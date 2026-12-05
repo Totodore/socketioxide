@@ -61,14 +61,21 @@ use socketioxide_core::{
     Sid, Uid,
     adapter::{
         BroadcastOptions, CoreAdapter, CoreLocalAdapter, DefinedAdapter, RemoteSocketData, Room,
-        RoomParam, SocketEmitter, Spawnable,
+        RoomParam, SocketEmitter,
         errors::{AdapterError, BroadcastError},
-        heartbeat::{HeartbeatSender, HeartbeatTracker, heartbeat_loop},
-        remote_packet::{
-            RequestIn, RequestOut, RequestTypeIn, RequestTypeOut, Response, ResponseType,
-            ResponseTypeId,
+        remote::{
+            InitRes as CoreInitRes,
+            heartbeat::{HeartbeatSender, HeartbeatTracker, heartbeat_loop},
+            operations::RemoteOperations,
+            remote_packet::{
+                RequestIn, RequestOut, RequestTypeIn, RequestTypeOut, Response, ResponseTypeId,
+            },
+            request::RemoteRequestHandler,
+            stream::{
+                AckStream, ChanStream, DropStream, ResponseHandlers, insert_response_handler,
+                wait_responses,
+            },
         },
-        stream::{AckStream, ChanStream, ResponseHandlers},
     },
     packet::Packet,
 };
@@ -76,9 +83,7 @@ use std::{
     borrow::Cow,
     collections::HashMap,
     fmt, future,
-    pin::Pin,
     sync::{Arc, Mutex, OnceLock},
-    task::{Context, Poll},
     time::Duration,
 };
 use tokio::{sync::mpsc, task::AbortHandle};
@@ -379,10 +384,7 @@ impl<E: SocketEmitter, D: Driver> CoreAdapter<E> for CustomPostgresAdapter<E, D>
         let fut = async move {
             self.driver.init(&self.config.table_name).await?;
 
-            let global_chan = self.get_global_chan();
-            let node_chan = self.get_node_chan(self.local.server_id());
-            let response_chan = self.get_response_chan(self.local.server_id());
-
+            let [global_chan, node_chan, response_chan] = self.channels();
             let channels = [
                 global_chan.as_str(),
                 node_chan.as_str(),
@@ -416,7 +418,7 @@ impl<E: SocketEmitter, D: Driver> CoreAdapter<E> for CustomPostgresAdapter<E, D>
             on_success();
             Ok(())
         };
-        InitRes(Box::pin(fut))
+        InitRes::<D>::new(Box::pin(fut))
     }
 
     async fn close(&self) -> Result<(), Self::Error> {
@@ -430,12 +432,18 @@ impl<E: SocketEmitter, D: Driver> CoreAdapter<E> for CustomPostgresAdapter<E, D>
             cleanup_task.abort();
         }
 
-        self.driver.close().await.map_err(Error::Driver)
+        let [global_chan, node_chan, response_chan] = self.channels();
+        let channels = [
+            global_chan.as_str(),
+            node_chan.as_str(),
+            response_chan.as_str(),
+        ];
+        self.driver.close(&channels).await.map_err(Error::Driver)
     }
 
     /// Get the number of servers by iterating over the node liveness heartbeats.
     async fn server_count(&self) -> Result<u16, Self::Error> {
-        Ok(self.heartbeat.server_count())
+        <Self as RemoteOperations<E>>::server_count(self).await
     }
 
     /// Broadcast a packet to all the servers to send them through their sockets.
@@ -444,14 +452,7 @@ impl<E: SocketEmitter, D: Driver> CoreAdapter<E> for CustomPostgresAdapter<E, D>
         packet: Packet,
         opts: BroadcastOptions,
     ) -> Result<(), BroadcastError> {
-        let node_id = self.local.server_id();
-        if !opts.is_local(node_id) {
-            let req = RequestOut::new(node_id, RequestTypeOut::Broadcast(&packet), &opts);
-            self.send_req(req, None).await.map_err(AdapterError::from)?;
-        }
-
-        self.local.broadcast(packet, opts)?;
-        Ok(())
+        <Self as RemoteOperations<E>>::broadcast(self, packet, opts).await
     }
 
     /// Broadcast a packet to all the servers to send them through their sockets.
@@ -496,16 +497,21 @@ impl<E: SocketEmitter, D: Driver> CoreAdapter<E> for CustomPostgresAdapter<E, D>
             self.local.server_id(),
             RequestTypeOut::BroadcastWithAck(&packet),
             &opts,
-        );
+        )
+        .with_ack_timeout(timeout);
         let req_id = req.id;
 
-        let remote_serv_cnt = self.server_count().await?.saturating_sub(1);
+        let remote_serv_cnt = <Self as RemoteOperations<E>>::server_count(self)
+            .await?
+            .saturating_sub(1);
         tracing::trace!(?remote_serv_cnt, "expecting acks from remote servers");
 
         let (tx, rx) = mpsc::channel(self.config.ack_response_buffer + remote_serv_cnt as usize);
         self.responses.lock().unwrap().insert(req_id, tx);
+        // Built before sending the request, to remove the handler if the send fails or is cancelled.
+        let rx = DropStream::new(ChanStream::new(rx), self.responses.clone(), req_id);
 
-        self.send_req(req, None).await?;
+        HeartbeatSender::send_req(self, req, None).await?;
         let (local, _) = self.local.broadcast_with_ack(packet, opts, timeout);
 
         // we wait for the configured ack timeout + the adapter request timeout
@@ -521,7 +527,7 @@ impl<E: SocketEmitter, D: Driver> CoreAdapter<E> for CustomPostgresAdapter<E, D>
         // arrived in the channel. `buffered` keeps wire order, which is required so that each
         // server's `BroadcastAckCount` is observed before its individual acks.
         let concurrency = std::cmp::max(self.config.ack_response_buffer, 1);
-        let remote: BoxStream<'static, AckPayload> = ChanStream::new(rx)
+        let remote: BoxStream<'static, AckPayload> = rx
             .map(move |payload| resolve_ack_payload(payload, driver.clone(), table_name.clone()))
             .buffered(concurrency)
             .filter_map(future::ready)
@@ -539,43 +545,11 @@ impl<E: SocketEmitter, D: Driver> CoreAdapter<E> for CustomPostgresAdapter<E, D>
     }
 
     async fn disconnect_socket(&self, opts: BroadcastOptions) -> Result<(), BroadcastError> {
-        if !opts.is_local(self.local.server_id()) {
-            let req = RequestOut::new(
-                self.local.server_id(),
-                RequestTypeOut::DisconnectSockets,
-                &opts,
-            );
-            self.send_req(req, None).await.map_err(AdapterError::from)?;
-        }
-        self.local
-            .disconnect_socket(opts)
-            .map_err(BroadcastError::Socket)?;
-
-        Ok(())
+        <Self as RemoteOperations<E>>::disconnect_socket(self, opts).await
     }
 
     async fn rooms(&self, opts: BroadcastOptions) -> Result<Vec<Room>, Self::Error> {
-        if opts.is_local(self.local.server_id()) {
-            return Ok(self.local.rooms(opts).into_iter().collect());
-        }
-        let req = RequestOut::new(self.local.server_id(), RequestTypeOut::AllRooms, &opts);
-        let req_id = req.id;
-
-        // First get the remote stream because postgres might send
-        // the responses before subscription is done.
-        let stream = self
-            .get_res::<()>(req_id, ResponseTypeId::AllRooms, opts.server_id)
-            .await?;
-        self.send_req(req, opts.server_id).await?;
-        let local = self.local.rooms(opts);
-        let rooms = stream
-            .filter_map(|item| std::future::ready(item.into_rooms()))
-            .fold(local, |mut acc, item| async move {
-                acc.extend(item);
-                acc
-            })
-            .await;
-        Ok(Vec::from_iter(rooms))
+        <Self as RemoteOperations<E>>::rooms(self, opts).await
     }
 
     async fn add_sockets(
@@ -583,17 +557,7 @@ impl<E: SocketEmitter, D: Driver> CoreAdapter<E> for CustomPostgresAdapter<E, D>
         opts: BroadcastOptions,
         rooms: impl RoomParam,
     ) -> Result<(), Self::Error> {
-        let rooms: Vec<Room> = rooms.into_room_iter().collect();
-        if !opts.is_local(self.local.server_id()) {
-            let req = RequestOut::new(
-                self.local.server_id(),
-                RequestTypeOut::AddSockets(&rooms),
-                &opts,
-            );
-            self.send_req(req, opts.server_id).await?;
-        }
-        self.local.add_sockets(opts, rooms);
-        Ok(())
+        <Self as RemoteOperations<E>>::add_sockets(self, opts, rooms).await
     }
 
     async fn del_sockets(
@@ -601,43 +565,14 @@ impl<E: SocketEmitter, D: Driver> CoreAdapter<E> for CustomPostgresAdapter<E, D>
         opts: BroadcastOptions,
         rooms: impl RoomParam,
     ) -> Result<(), Self::Error> {
-        let rooms: Vec<Room> = rooms.into_room_iter().collect();
-        if !opts.is_local(self.local.server_id()) {
-            let req = RequestOut::new(
-                self.local.server_id(),
-                RequestTypeOut::DelSockets(&rooms),
-                &opts,
-            );
-            self.send_req(req, opts.server_id).await?;
-        }
-        self.local.del_sockets(opts, rooms);
-        Ok(())
+        <Self as RemoteOperations<E>>::del_sockets(self, opts, rooms).await
     }
 
     async fn fetch_sockets(
         &self,
         opts: BroadcastOptions,
     ) -> Result<Vec<RemoteSocketData>, Self::Error> {
-        if opts.is_local(self.local.server_id()) {
-            return Ok(self.local.fetch_sockets(opts));
-        }
-        let req = RequestOut::new(self.local.server_id(), RequestTypeOut::FetchSockets, &opts);
-        // First get the remote stream because postgres might send
-        // the responses before subscription is done.
-        let remote = self
-            .get_res::<RemoteSocketData>(req.id, ResponseTypeId::FetchSockets, opts.server_id)
-            .await?;
-
-        self.send_req(req, opts.server_id).await?;
-        let local = self.local.fetch_sockets(opts);
-        let sockets = remote
-            .filter_map(|item| future::ready(item.into_fetch_sockets()))
-            .fold(local, |mut acc, item| async move {
-                acc.extend(item);
-                acc
-            })
-            .await;
-        Ok(sockets)
+        <Self as RemoteOperations<E>>::fetch_sockets(self, opts).await
     }
 
     fn get_local(&self) -> &CoreLocalAdapter<E> {
@@ -724,7 +659,7 @@ impl<E: SocketEmitter, D: Driver> CustomPostgresAdapter<E, D> {
                 };
 
                 tx.try_send(payload)
-                    .inspect_err(|err| tracing::debug!("failed to send response to handler: {err}"))
+                    .inspect_err(|err| tracing::debug!(%err, "failed to send response to handler"))
                     .ok();
             }
         };
@@ -755,128 +690,171 @@ impl<E: SocketEmitter, D: Driver> CustomPostgresAdapter<E, D> {
         }
     }
 
-    fn recv_req(self: &Arc<Self>, req: RequestIn) {
-        tracing::trace!(?req, "incoming request");
-        match (req.r#type, req.opts) {
-            (RequestTypeIn::Broadcast(p), Some(opts)) => self.recv_broadcast(opts, p),
-            (RequestTypeIn::BroadcastWithAck(p), Some(opts)) => self
-                .clone()
-                .recv_broadcast_with_ack(req.node_id, req.id, p, opts),
-            (RequestTypeIn::DisconnectSockets, Some(opts)) => self.recv_disconnect_sockets(opts),
-            (RequestTypeIn::AllRooms, Some(opts)) => self.recv_rooms(req.node_id, req.id, opts),
-            (RequestTypeIn::AddSockets(rooms), Some(opts)) => self.recv_add_sockets(opts, rooms),
-            (RequestTypeIn::DelSockets(rooms), Some(opts)) => self.recv_del_sockets(opts, rooms),
-            (RequestTypeIn::FetchSockets, Some(opts)) => {
-                self.recv_fetch_sockets(req.node_id, req.id, opts)
-            }
-            req_type @ (RequestTypeIn::Heartbeat | RequestTypeIn::InitHeartbeat, _) => {
-                self.recv_heartbeat(&self.heartbeat, req_type.0, req.node_id)
-            }
-            _ => (),
-        }
+    // == All channels are hashed to avoid thresspassing the 63 bytes limit on postgres channel ==
+    // We cannot constraint the length of the channel name because it is generated dynamically.
+
+    /// The channels this adapter listens to.
+    fn channels(&self) -> [String; 3] {
+        let uid = self.local.server_id();
+        [
+            self.get_global_chan(),
+            self.get_node_chan(uid),
+            self.get_response_chan(uid),
+        ]
+    }
+    fn get_global_chan(&self) -> String {
+        let chan = format!("{}#{}", self.config.prefix, self.local.path());
+        hash_chan(&chan)
+    }
+    fn get_node_chan(&self, uid: Uid) -> String {
+        let chan = format!("{}{}{}", self.config.prefix, self.local.path(), uid);
+        hash_chan(&chan)
+    }
+    fn get_response_chan(&self, uid: Uid) -> String {
+        let chan = format!(
+            "response-{}{}{}",
+            self.config.prefix,
+            self.local.path(),
+            uid
+        );
+        hash_chan(&chan)
+    }
+}
+
+impl<E: SocketEmitter, D: Driver> RemoteOperations<E> for CustomPostgresAdapter<E, D> {
+    type Error = Error<D>;
+
+    fn local(&self) -> &CoreLocalAdapter<E> {
+        &self.local
     }
 
-    fn recv_broadcast(&self, opts: BroadcastOptions, packet: Packet) {
-        tracing::trace!(?opts, "incoming broadcast");
-        if let Err(e) = self.local.broadcast(packet, opts) {
-            let ns = self.local.path();
-            tracing::warn!(node_id = %self.local.server_id(), ?ns, "remote request broadcast handler: {:?}", e);
-        }
+    fn uid(&self) -> Uid {
+        self.local.server_id()
     }
 
-    fn recv_disconnect_sockets(&self, opts: BroadcastOptions) {
-        if let Err(e) = self.local.disconnect_socket(opts) {
-            let ns = self.local.path();
-            tracing::warn!(
-                node_id = %self.local.server_id(),
-                %ns,
-                "remote request disconnect sockets handler: {:?}",
-                e
-            );
-        }
+    async fn server_count(&self) -> Result<u16, Self::Error> {
+        Ok(self.heartbeat.server_count())
     }
 
-    fn recv_broadcast_with_ack(
-        self: Arc<Self>,
-        origin: Uid,
+    async fn send_req(&self, req: RequestOut<'_>, target: Option<Uid>) -> Result<(), Error<D>> {
+        HeartbeatSender::send_req(self, req, target).await
+    }
+
+    /// Await for all the responses from the remote servers.
+    /// If the target node is specified, only await for the response from that node.
+    async fn get_res<T: DeserializeOwned + fmt::Debug + Send + 'static>(
+        &self,
         req_id: Sid,
-        packet: Packet,
-        opts: BroadcastOptions,
-    ) {
-        let (stream, count) = self.local.broadcast_with_ack(packet, opts, None);
-        tokio::spawn(async move {
-            let on_err = |err| {
-                let ns = self.local.path();
-                tracing::warn!(
-                    node_id = %self.local.server_id(),
-                    %ns,
-                    "remote request broadcast with ack handler errors: {:?}",
-                    err
-                );
-            };
-            // First send the count of expected acks to the server that sent the request.
-            // This is used to keep track of the number of expected acks.
-            let res = Response {
-                r#type: ResponseType::<()>::BroadcastAckCount(count),
-                node_id: self.local.server_id(),
-            };
-            if let Err(err) = self.send_res(req_id, origin, res).await {
-                on_err(err);
-                return;
-            }
+        response_type: ResponseTypeId,
+        target: Option<Uid>,
+    ) -> Result<impl Stream<Item = Response<T>> + Send, Error<D>> {
+        // Check for specific target node
+        let remote_serv_cnt = if target.is_none() {
+            <Self as RemoteOperations<E>>::server_count(self)
+                .await?
+                .saturating_sub(1) as usize
+        } else {
+            1
+        };
 
-            // Then send the acks as they are received.
-            futures_util::pin_mut!(stream);
-            while let Some(ack) = stream.next().await {
-                let res = Response {
-                    r#type: ResponseType::BroadcastAck(ack),
-                    node_id: self.local.server_id(),
-                };
-                if let Err(err) = self.send_res(req_id, origin, res).await {
-                    on_err(err);
-                    return;
+        let rx = insert_response_handler(&self.responses, req_id, remote_serv_cnt);
+        let stream = ChanStream::new(rx);
+
+        // Overlap attachment fetches across servers while preserving arrival order so that
+        // `take(remote_serv_cnt)` still closes the stream after exactly one response per server.
+        let concurrency = std::cmp::max(remote_serv_cnt, 1);
+        let stream = stream
+            .map(async move |payload| match payload {
+                ResponsePayload::Data(data) => serde_json::from_str::<Response<T>>(data.get())
+                    .inspect_err(|err| tracing::warn!(%err, "error decoding response"))
+                    .ok(),
+                ResponsePayload::Attachment { id, is_binary } => {
+                    resolve_attachment(&self.driver, &self.config.table_name, id, is_binary)
+                        .await
+                        .inspect_err(|err| tracing::warn!(%err, "error fetching attachment"))
+                        .ok()
                 }
-            }
-        });
+            })
+            .buffered(concurrency)
+            .filter_map(future::ready);
+
+        Ok(wait_responses(
+            stream,
+            self.responses.clone(),
+            req_id,
+            response_type,
+            remote_serv_cnt,
+            self.config.request_timeout,
+        ))
+    }
+}
+
+impl<E: SocketEmitter, D: Driver> HeartbeatSender for CustomPostgresAdapter<E, D> {
+    type Error = Error<D>;
+
+    fn uid(&self) -> Uid {
+        self.local.server_id()
     }
 
-    fn recv_rooms(&self, origin: Uid, req_id: Sid, opts: BroadcastOptions) {
-        let rooms = self.local.rooms(opts);
-        let res = Response {
-            r#type: ResponseType::<()>::AllRooms(rooms),
-            node_id: self.local.server_id(),
+    /// Send a request to a specific target node or broadcast it to all nodes if no target is specified.
+    ///
+    /// The request body is serialized as JSON and wrapped in a [`RequestPacket`]. When the
+    /// serialized body exceeds [`PostgresAdapterConfig::payload_threshold`], it is stored in the
+    /// attachment table and only the row id travels over NOTIFY.
+    async fn send_req(&self, req: RequestOut<'_>, target: Option<Uid>) -> Result<(), Error<D>> {
+        tracing::trace!(?req, "sending request");
+        let chan = match target {
+            Some(target) => self.get_node_chan(target),
+            None => self.get_global_chan(),
         };
-        let fut = self.send_res(req_id, origin, res);
-        let ns = self.local.path().clone();
-        let uid = self.local.server_id();
-        tokio::spawn(async move {
-            if let Err(err) = fut.await {
-                tracing::warn!(?uid, ?ns, "remote request rooms handler: {:?}", err);
-            }
-        });
-    }
 
-    fn recv_add_sockets(&self, opts: BroadcastOptions, rooms: Vec<Room>) {
-        self.local.add_sockets(opts, rooms);
-    }
-
-    fn recv_del_sockets(&self, opts: BroadcastOptions, rooms: Vec<Room>) {
-        self.local.del_sockets(opts, rooms);
-    }
-    fn recv_fetch_sockets(&self, origin: Uid, req_id: Sid, opts: BroadcastOptions) {
-        let sockets = self.local.fetch_sockets(opts);
-        let res = Response {
-            node_id: self.local.server_id(),
-            r#type: ResponseType::FetchSockets(sockets),
+        let node_id = self.local.server_id();
+        let is_binary = req.is_binary();
+        let body = if is_binary {
+            rmp_serde::to_vec(&req)?
+        } else {
+            serde_json::to_vec(&req)?
         };
-        let fut = self.send_res(req_id, origin, res);
-        let ns = self.local.path().clone();
-        let uid = self.local.server_id();
-        tokio::spawn(async move {
-            if let Err(err) = fut.await {
-                tracing::warn!(?uid, ?ns, "remote request fetch sockets handler: {:?}", err);
-            }
-        });
+
+        let payload = if body.len() >= self.config.payload_threshold || is_binary {
+            let id = self
+                .driver
+                .push_attachment(&self.config.table_name, &body)
+                .await
+                .map_err(Error::Driver)?;
+
+            tracing::debug!(id, req_id = %req.id, "pushed attachment");
+
+            serde_json::to_string(&RequestPacket::<()>::RequestWithAttachment {
+                node_id,
+                is_binary,
+                id,
+            })?
+        } else {
+            assert!(
+                !is_binary,
+                "binary packets should be stored in attachment table and serialized in msgpack"
+            );
+
+            let body =
+                String::from_utf8(body).expect("this should be serde_json output and valid UTF8");
+            let payload = RawValue::from_string(body)?;
+            serde_json::to_string(&RequestPacket::Request { node_id, payload })?
+        };
+
+        self.driver
+            .notify(&chan, &payload)
+            .await
+            .map_err(Error::Driver)?;
+        Ok(())
+    }
+}
+
+impl<E: SocketEmitter, D: Driver> RemoteRequestHandler<E> for CustomPostgresAdapter<E, D> {
+    type Error = Error<D>;
+
+    fn local(&self) -> &CoreLocalAdapter<E> {
+        &self.local
     }
 
     /// Send a response to the node that sent the request.
@@ -889,8 +867,8 @@ impl<E: SocketEmitter, D: Driver> CustomPostgresAdapter<E, D> {
         req_id: Sid,
         req_origin: Uid,
         res: Response<T>,
-    ) -> impl Future<Output = Result<(), Error<D>>> + 'static {
-        tracing::trace!(?res, "sending response for {req_id} req to {req_origin}");
+    ) -> impl Future<Output = Result<(), Error<D>>> + Send + 'static {
+        tracing::trace!(%req_id, %req_origin, ?res, "sending response");
         let driver = self.driver.clone();
         let chan = self.get_response_chan(req_origin);
         let table = self.config.table_name.clone();
@@ -933,129 +911,8 @@ impl<E: SocketEmitter, D: Driver> CustomPostgresAdapter<E, D> {
         }
     }
 
-    /// Await for all the responses from the remote servers.
-    /// If the target node is specified, only await for the response from that node.
-    async fn get_res<T: DeserializeOwned + fmt::Debug>(
-        &self,
-        req_id: Sid,
-        response_type: ResponseTypeId,
-        target: Option<Uid>,
-    ) -> Result<impl Stream<Item = Response<T>>, Error<D>> {
-        // Check for specific target node
-        let remote_serv_cnt = if target.is_none() {
-            self.server_count().await?.saturating_sub(1) as usize
-        } else {
-            1
-        };
-
-        let (tx, rx) = mpsc::channel(std::cmp::max(remote_serv_cnt, 1));
-        self.responses.lock().unwrap().insert(req_id, tx);
-        let stream = ChanStream::new(rx);
-
-        // Overlap attachment fetches across servers while preserving arrival order so that
-        // `take(remote_serv_cnt)` still closes the stream after exactly one response per server.
-        let concurrency = std::cmp::max(remote_serv_cnt, 1);
-        let stream = stream
-            .map(async move |payload| match payload {
-                ResponsePayload::Data(data) => serde_json::from_str::<Response<T>>(data.get())
-                    .inspect_err(|err| tracing::warn!("error decoding response: {err}"))
-                    .ok(),
-                ResponsePayload::Attachment { id, is_binary } => {
-                    resolve_attachment(&self.driver, &self.config.table_name, id, is_binary)
-                        .await
-                        .inspect_err(|err| tracing::warn!("error fetching attachment: {err}"))
-                        .ok()
-                }
-            })
-            .buffered(concurrency)
-            .filter_map(future::ready)
-            .filter(move |item| future::ready(ResponseTypeId::from(&item.r#type) == response_type))
-            .take(remote_serv_cnt)
-            .take_until(tokio::time::sleep(self.config.request_timeout));
-
-        Ok(stream)
-    }
-
-    // == All channels are hashed to avoid thresspassing the 63 bytes limit on postgres channel ==
-    // We cannot constraint the length of the channel name because it is generated dynamically.
-
-    fn get_global_chan(&self) -> String {
-        let chan = format!("{}#{}", self.config.prefix, self.local.path());
-        hash_chan(&chan)
-    }
-    fn get_node_chan(&self, uid: Uid) -> String {
-        let chan = format!("{}{}{}", self.config.prefix, self.local.path(), uid);
-        hash_chan(&chan)
-    }
-    fn get_response_chan(&self, uid: Uid) -> String {
-        let chan = format!(
-            "response-{}{}{}",
-            self.config.prefix,
-            self.local.path(),
-            uid
-        );
-        hash_chan(&chan)
-    }
-}
-
-impl<E: SocketEmitter, D: Driver> HeartbeatSender for CustomPostgresAdapter<E, D> {
-    type Error = Error<D>;
-
-    fn uid(&self) -> Uid {
-        self.local.server_id()
-    }
-
-    /// Send a request to a specific target node or broadcast it to all nodes if no target is specified.
-    ///
-    /// The request body is serialized as JSON and wrapped in a [`RequestPacket`]. When the
-    /// serialized body exceeds [`PostgresAdapterConfig::payload_threshold`], it is stored in the
-    /// attachment table and only the row id travels over NOTIFY.
-    async fn send_req(&self, req: RequestOut<'_>, target: Option<Uid>) -> Result<(), Error<D>> {
-        tracing::trace!(?req, "sending request");
-        let chan = match target {
-            Some(target) => self.get_node_chan(target),
-            None => self.get_global_chan(),
-        };
-
-        let node_id = self.local.server_id();
-        let is_binary = req.is_binary();
-        let body = if is_binary {
-            rmp_serde::to_vec(&req)?
-        } else {
-            serde_json::to_vec(&req)?
-        };
-
-        let payload = if body.len() >= self.config.payload_threshold || is_binary {
-            let id = self
-                .driver
-                .push_attachment(&self.config.table_name, &body)
-                .await
-                .map_err(Error::Driver)?;
-
-            tracing::debug!("pushed attachment {id} for req {}", req.id);
-
-            serde_json::to_string(&RequestPacket::<()>::RequestWithAttachment {
-                node_id,
-                is_binary,
-                id,
-            })?
-        } else {
-            assert!(
-                !is_binary,
-                "binary packets should be stored in attachment table and serialized in msgpack"
-            );
-
-            let body =
-                String::from_utf8(body).expect("this should be serde_json output and valid UTF8");
-            let payload = RawValue::from_string(body)?;
-            serde_json::to_string(&RequestPacket::Request { node_id, payload })?
-        };
-
-        self.driver
-            .notify(&chan, &payload)
-            .await
-            .map_err(Error::Driver)?;
-        Ok(())
+    fn recv_heartbeat(self: &Arc<Self>, req_type: RequestTypeIn, origin: Uid) {
+        HeartbeatSender::recv_heartbeat(self, &self.heartbeat, req_type, origin);
     }
 }
 
@@ -1065,25 +922,7 @@ fn hash_chan(chan: &str) -> String {
 }
 
 /// The result of the init future.
-#[must_use = "futures do nothing unless you `.await` or poll them"]
-pub struct InitRes<D: Driver>(futures_core::future::BoxFuture<'static, Result<(), D::Error>>);
-
-impl<D: Driver> Future for InitRes<D> {
-    type Output = Result<(), D::Error>;
-
-    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        self.0.as_mut().poll(cx)
-    }
-}
-impl<D: Driver> Spawnable for InitRes<D> {
-    fn spawn(self) {
-        tokio::spawn(async move {
-            if let Err(e) = self.0.await {
-                tracing::error!("error initializing adapter: {e}");
-            }
-        });
-    }
-}
+pub type InitRes<D> = CoreInitRes<<D as Driver>::Error>;
 
 /// Resolve an ack payload either from a direct notify payload
 /// or an attachment that might be JSON or MsgPack.
@@ -1106,7 +945,7 @@ async fn resolve_ack_payload<D: Driver>(
             id,
             is_binary: true,
         } => {
-            tracing::debug!("resolving attachment {id}");
+            tracing::debug!(id, "resolving attachment");
             driver
                 .get_attachment(&table, id)
                 .await
@@ -1127,7 +966,7 @@ async fn resolve_attachment<T: DeserializeOwned, D: Driver>(
         .get_attachment(table_name, id)
         .await
         .map_err(Error::Driver)?;
-    tracing::debug!("resolving attachment {id}");
+    tracing::debug!(id, "resolving attachment");
     if is_binary {
         Ok(rmp_serde::from_slice(&bytes)?)
     } else {
@@ -1192,4 +1031,196 @@ fn decode_postgres_ack<E: serde::de::DeserializeOwned + fmt::Debug>(
     item: AckPayload,
 ) -> Result<Response<E>, Box<dyn std::error::Error + Send>> {
     item.deserialize()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        pin::Pin,
+        task::{Context, Poll},
+        time::Duration,
+    };
+
+    use futures_core::{FusedStream, Stream};
+    use serde::{Deserialize, Serialize};
+    use socketioxide_core::{
+        Sid, Str, Uid, Value,
+        adapter::errors::SocketError,
+        adapter::{
+            BroadcastFlags, BroadcastIter, BroadcastOptions, CoreAdapter, CoreLocalAdapter,
+            RemoteSocketData, SocketEmitter,
+        },
+        packet::Packet,
+        parser::Parse,
+    };
+    use socketioxide_parser_common::CommonParser;
+
+    use super::*;
+
+    struct StubEmitter(Str);
+    struct StubAckStream;
+    impl Stream for StubAckStream {
+        type Item = (Sid, Result<Value, StubAckError>);
+        fn poll_next(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+            Poll::Ready(None)
+        }
+    }
+    impl FusedStream for StubAckStream {
+        fn is_terminated(&self) -> bool {
+            true
+        }
+    }
+    #[derive(Debug, Serialize, Deserialize)]
+    struct StubAckError;
+    impl fmt::Display for StubAckError {
+        fn fmt(&self, _: &mut fmt::Formatter<'_>) -> fmt::Result {
+            Ok(())
+        }
+    }
+    impl std::error::Error for StubAckError {}
+
+    impl SocketEmitter for StubEmitter {
+        type AckError = StubAckError;
+        type AckStream = StubAckStream;
+        fn get_all_sids(&self, _: impl Fn(&Sid) -> bool) -> Vec<Sid> {
+            vec![]
+        }
+        fn get_remote_sockets(&self, _: BroadcastIter<'_>) -> Vec<RemoteSocketData> {
+            vec![]
+        }
+        fn send_many(&self, _: BroadcastIter<'_>, _: Value) -> Result<(), Vec<SocketError>> {
+            Ok(())
+        }
+        fn send_many_volatile(&self, _: BroadcastIter<'_>, _: Value) {}
+        fn send_many_with_ack(
+            &self,
+            _: BroadcastIter<'_>,
+            _: Packet,
+            _: Option<Duration>,
+        ) -> (Self::AckStream, u32) {
+            (StubAckStream, 0)
+        }
+        fn disconnect_many(&self, _: Vec<Sid>) -> Result<(), Vec<SocketError>> {
+            Ok(())
+        }
+        fn path(&self) -> &Str {
+            &self.0
+        }
+        fn parser(&self) -> impl Parse {
+            CommonParser
+        }
+        fn server_id(&self) -> Uid {
+            Uid::ZERO
+        }
+        fn ack_timeout(&self) -> Duration {
+            Duration::from_secs(5)
+        }
+    }
+
+    /// What the driver does when the adapter sends a request.
+    #[derive(Debug, Clone, Copy)]
+    enum Mode {
+        Success,
+        Fail,
+        Hang,
+    }
+
+    impl Mode {
+        async fn run(self) -> Result<(), std::io::Error> {
+            match self {
+                Mode::Success => Ok(()),
+                Mode::Fail => Err(std::io::Error::other("backend is down")),
+                Mode::Hang => std::future::pending().await,
+            }
+        }
+    }
+
+    struct StubNotification;
+    impl Notification for StubNotification {
+        fn channel(&self) -> &str {
+            ""
+        }
+        fn payload(&self) -> &str {
+            ""
+        }
+    }
+
+    #[derive(Clone)]
+    struct StubDriver(Mode);
+    impl Driver for StubDriver {
+        type Error = std::io::Error;
+        type Notification = StubNotification;
+        type NotificationStream = futures_util::stream::Empty<StubNotification>;
+
+        async fn init(&self, _: &str) -> Result<(), Self::Error> {
+            Ok(())
+        }
+        async fn listen(&self, _: &[&str]) -> Result<Self::NotificationStream, Self::Error> {
+            Ok(futures_util::stream::empty())
+        }
+        async fn notify(&self, _: &str, _: &str) -> Result<(), Self::Error> {
+            self.0.run().await
+        }
+        async fn push_attachment(&self, _: &str, _: &[u8]) -> Result<i64, Self::Error> {
+            Ok(0)
+        }
+        async fn get_attachment(&self, _: &str, _: i64) -> Result<Vec<u8>, Self::Error> {
+            Ok(vec![])
+        }
+        async fn cleanup_attachments(&self, _: &str, _: Duration) -> Result<(), Self::Error> {
+            Ok(())
+        }
+        async fn close(&self, _: &[&str]) -> Result<(), Self::Error> {
+            Ok(())
+        }
+    }
+
+    fn adapter(mode: Mode) -> CustomPostgresAdapter<StubEmitter, StubDriver> {
+        let state =
+            PostgresAdapterCtr::new_with_driver(StubDriver(mode), PostgresAdapterConfig::default());
+        CoreAdapter::new(&state, CoreLocalAdapter::new(StubEmitter(Str::from("/"))))
+    }
+
+    // `broadcast_with_ack` registers a response handler before publishing its request.
+    // The handler must be removed when the request can't be sent, otherwise each failed
+    // publish (e.g. during a backend outage) leaks one entry for the lifetime of the namespace.
+    fn packet() -> Packet {
+        Packet::event(Str::from("/"), Value::Str(Str::from("[\"event\"]"), None))
+    }
+
+    fn opts() -> BroadcastOptions {
+        let mut opts = BroadcastOptions::default();
+        opts.add_flag(BroadcastFlags::Broadcast);
+        opts
+    }
+
+    #[tokio::test]
+    async fn failed_request_removes_the_response_handler() {
+        let adapter = adapter(Mode::Fail);
+        let res = adapter.broadcast_with_ack(packet(), opts(), None).await;
+        assert!(matches!(res, Err(Error::Driver(_))));
+        assert!(adapter.responses.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn cancelled_request_removes_the_response_handler() {
+        let adapter = adapter(Mode::Hang);
+        let fut = adapter.broadcast_with_ack(packet(), opts(), None);
+        let res = tokio::time::timeout(Duration::from_millis(10), fut).await;
+        assert!(res.is_err());
+        assert!(adapter.responses.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn response_handler_lives_as_long_as_the_stream() {
+        let adapter = adapter(Mode::Success);
+        let stream = adapter
+            .broadcast_with_ack(packet(), opts(), None)
+            .await
+            .map_err(|_| "broadcast should succeed")
+            .unwrap();
+        assert_eq!(adapter.responses.lock().unwrap().len(), 1);
+        drop(stream);
+        assert!(adapter.responses.lock().unwrap().is_empty());
+    }
 }

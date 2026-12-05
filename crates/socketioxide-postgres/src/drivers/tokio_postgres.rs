@@ -7,7 +7,7 @@ use futures_util::{StreamExt, sink, stream};
 use tokio::sync::mpsc;
 use tokio_postgres::{AsyncMessage, Client, Config, Socket, tls::MakeTlsConnect};
 
-use socketioxide_core::adapter::stream::ChanStream;
+use socketioxide_core::adapter::remote::stream::ChanStream;
 
 use super::{Driver, INIT_LOCK_KEY};
 
@@ -36,7 +36,7 @@ async fn dispatch_notifs(
 
     tracing::trace!(
         chan = notif.channel(),
-        "dispatching postgre notif to listeners"
+        "dispatching postgres notification to listeners"
     );
 
     if let Some((_, tx)) = listeners
@@ -46,13 +46,24 @@ async fn dispatch_notifs(
         .find(|(chan, _)| chan == notif.channel())
     {
         if let Err(e) = tx.try_send(notif) {
-            tracing::warn!("failed to send notification: {}", e);
+            tracing::warn!(%e, "failed to send notification");
         }
     } else {
-        tracing::debug!("no listener for channel {}", notif.channel());
+        tracing::debug!(chan = notif.channel(), "no listener for channel");
     }
 
     Ok(listeners)
+}
+
+fn remove_listeners(listeners: &mut Listeners, channels: &[&str]) {
+    listeners.retain(|(chan, _)| !channels.contains(&chan.as_str()));
+}
+
+fn unlisten_query(channels: &[&str]) -> String {
+    channels
+        .iter()
+        .map(|chan| format!(r#"UNLISTEN "{chan}";"#))
+        .collect()
 }
 
 impl TokioPostgresDriver {
@@ -159,9 +170,11 @@ impl Driver for TokioPostgresDriver {
         Ok(())
     }
 
-    async fn close(&self) -> Result<(), Self::Error> {
-        self.client.execute("UNLISTEN *", &[]).await?;
-        Ok(())
+    async fn close(&self, channels: &[&str]) -> Result<(), Self::Error> {
+        remove_listeners(&mut self.listeners.write().unwrap(), channels);
+        // The connection is shared between all the adapters: `UNLISTEN *` would also
+        // stop the notifications of the other namespaces.
+        self.client.batch_execute(&unlisten_query(channels)).await
     }
 }
 
@@ -172,5 +185,29 @@ impl super::Notification for tokio_postgres::Notification {
 
     fn payload(&self) -> &str {
         tokio_postgres::Notification::payload(self)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unlisten_query_only_targets_the_channels() {
+        assert_eq!(unlisten_query(&["a", "b"]), r#"UNLISTEN "a";UNLISTEN "b";"#);
+    }
+
+    #[test]
+    fn remove_listeners_only_removes_the_channels() {
+        let (tx, _rx) = mpsc::channel(1);
+        let mut listeners: Listeners = ["a", "b", "c"]
+            .into_iter()
+            .map(|chan| (chan.to_string(), tx.clone()))
+            .collect();
+
+        remove_listeners(&mut listeners, &["a", "c"]);
+
+        assert_eq!(listeners.len(), 1);
+        assert_eq!(listeners[0].0, "b");
     }
 }

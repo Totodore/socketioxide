@@ -5,7 +5,6 @@ edition.workspace = true
 rust-version.workspace = true
 authors.workspace = true
 repository.workspace = true
-homepage.workspace = true
 keywords.workspace = true
 categories.workspace = true
 license.workspace = true
@@ -13,7 +12,6 @@ publish = false
 
 [dependencies]
 socketioxide = { path = "../../crates/socketioxide", default-features = false, features = [
-    "tracing",
     "msgpack",
 ] }
 socketioxide-redis = { path = "../../crates/socketioxide-redis", features = [
@@ -101,3 +99,6 @@ path = "src/bins/tokio_postgres.rs"
 [[bin]]
 name = "tokio-postgres-e2e-msgpack"
 path = "src/bins/tokio_postgres_msgpack.rs"
+
+[lints]
+workspace = true

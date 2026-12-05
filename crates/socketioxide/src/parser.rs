@@ -45,10 +45,11 @@ impl Parse for Parser {
             #[cfg(feature = "msgpack")]
             Parser::MsgPack(p) => p.encode(packet),
         };
-        #[cfg(feature = "tracing")]
         match &value {
-            Value::Str(value, bins) => tracing::trace!(?value, ?bins, "packet encoded:"),
-            Value::Bytes(value) => tracing::trace!("packet encoded: {:X}", value),
+            Value::Str(value, bins) => tracing::trace!(?value, ?bins, "packet encoded"),
+            Value::Bytes(value) => {
+                tracing::trace!(value = format_args!("{value:X}"), "packet encoded")
+            }
         }
 
         value
@@ -60,8 +61,11 @@ impl Parse for Parser {
         state: &ParserState,
         bin: Bytes,
     ) -> Result<Packet, ParseError> {
-        #[cfg(feature = "tracing")]
-        tracing::trace!(?state, "decoding bin payload: {:X}", bin);
+        tracing::trace!(
+            ?state,
+            bin = format_args!("{bin:X}"),
+            "decoding bin payload"
+        );
 
         let packet = match self {
             Parser::Common(p) => p.decode_bin(config, state, bin),
@@ -69,8 +73,7 @@ impl Parse for Parser {
             Parser::MsgPack(p) => p.decode_bin(config, state, bin),
         }?;
 
-        #[cfg(feature = "tracing")]
-        tracing::trace!(?packet, "bin payload decoded:");
+        tracing::trace!(?packet, "bin payload decoded");
         Ok(packet)
     }
     fn decode_str(
@@ -79,8 +82,7 @@ impl Parse for Parser {
         state: &ParserState,
         data: Str,
     ) -> Result<Packet, ParseError> {
-        #[cfg(feature = "tracing")]
-        tracing::trace!(?data, ?state, "decoding str payload:");
+        tracing::trace!(?data, ?state, "decoding str payload");
 
         let packet = match self {
             Parser::Common(p) => p.decode_str(config, state, data),
@@ -88,8 +90,7 @@ impl Parse for Parser {
             Parser::MsgPack(p) => p.decode_str(config, state, data),
         }?;
 
-        #[cfg(feature = "tracing")]
-        tracing::trace!(?packet, "str payload decoded:");
+        tracing::trace!(?packet, "str payload decoded");
         Ok(packet)
     }
 
@@ -103,8 +104,7 @@ impl Parse for Parser {
             #[cfg(feature = "msgpack")]
             Parser::MsgPack(p) => p.encode_value(data, event),
         };
-        #[cfg(feature = "tracing")]
-        tracing::trace!(?value, "value encoded:");
+        tracing::trace!(?value, "value encoded");
         value
     }
 
@@ -113,8 +113,7 @@ impl Parse for Parser {
         value: &'de mut Value,
         with_event: bool,
     ) -> Result<T, ParserError> {
-        #[cfg(feature = "tracing")]
-        tracing::trace!(?value, "decoding value:");
+        tracing::trace!(?value, "decoding value");
         match self {
             Parser::Common(p) => p.decode_value(value, with_event),
             #[cfg(feature = "msgpack")]

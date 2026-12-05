@@ -97,9 +97,14 @@ impl<S: TransportSvc> Transport<S> {
     /// Replace the `Upgrading` variant with the transport the probe selected.
     fn settle_upgrade_to(&mut self, upgraded: bool) {
         if upgraded {
-            tracing::debug!("upgrade done, switching to the websocket transport");
-            self.settle_upgrade(|upgrading| Transport::Websocket {
-                inner: upgrading.into_next(),
+            self.settle_upgrade(|upgrading| {
+                tracing::debug!(
+                    sid = %upgrading.sid(),
+                    "upgrade done, switching to the websocket transport"
+                );
+                Transport::Websocket {
+                    inner: upgrading.into_next(),
+                }
             });
         } else {
             self.settle_upgrade(|upgrading| Transport::Polling {
@@ -157,7 +162,7 @@ impl<S: TransportSvc> Stream for Transport<S> {
             Transport::Polling { inner } => {
                 Pin::new(inner).poll_next(cx).map_err(ClientError::polling)
             }
-            Transport::Upgrading { inner } => match ready!(Pin::new(inner).poll_next(cx)) {
+            Transport::Upgrading { inner } => match ready!(Pin::new(&mut *inner).poll_next(cx)) {
                 // the upgrade packet signals the completed handshake
                 Some(Ok(Packet::Upgrade)) => {
                     this.settle_upgrade_to(true);
@@ -166,7 +171,7 @@ impl<S: TransportSvc> Stream for Transport<S> {
                 }
                 Some(Ok(packet)) => Poll::Ready(Some(Ok(packet))),
                 Some(Err(UpgradeError::Recoverable(err))) => {
-                    tracing::debug!("upgrade failed ({err}), falling back to polling");
+                    tracing::debug!(sid = %inner.sid(), %err, "upgrade failed, falling back to polling");
                     this.settle_upgrade_to(false);
                     cx.waker().wake_by_ref();
                     Poll::Pending

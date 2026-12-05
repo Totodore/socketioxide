@@ -92,30 +92,36 @@ use std::{
     borrow::Cow,
     collections::HashMap,
     fmt, future,
-    pin::Pin,
-    sync::{Arc, Mutex},
-    task::{Context, Poll},
+    sync::{Arc, Mutex, OnceLock},
     time::Duration,
 };
 
 use futures_core::{Stream, future::Future};
 use futures_util::{StreamExt, future::Either};
 use serde::{Serialize, de::DeserializeOwned};
-use socketioxide_core::adapter::remote_packet::{
-    RequestIn, RequestOut, RequestTypeIn, RequestTypeOut, Response, ResponseType, ResponseTypeId,
-};
 use socketioxide_core::{
     Sid, Uid,
     adapter::errors::{AdapterError, BroadcastError},
     adapter::{
         BroadcastOptions, CoreAdapter, CoreLocalAdapter, DefinedAdapter, RemoteSocketData, Room,
-        RoomParam, SocketEmitter, Spawnable,
-        heartbeat::{HeartbeatSender, HeartbeatTracker, heartbeat_loop},
-        stream::{AckStream, ChanStream, DropStream, ResponseHandlers},
+        RoomParam, SocketEmitter,
+        remote::{
+            InitRes as CoreInitRes,
+            heartbeat::{HeartbeatSender, HeartbeatTracker, heartbeat_loop},
+            operations::RemoteOperations,
+            remote_packet::{
+                RequestIn, RequestOut, RequestTypeIn, RequestTypeOut, Response, ResponseTypeId,
+            },
+            request::RemoteRequestHandler,
+            stream::{
+                AckStream, ChanStream, DropStream, ResponseHandlers, insert_response_handler,
+                wait_responses,
+            },
+        },
     },
     packet::Packet,
 };
-use tokio::sync::mpsc;
+use tokio::{sync::mpsc, task::AbortHandle};
 
 use drivers::{Driver, Item, ItemHeader};
 
@@ -324,13 +330,16 @@ pub struct CustomMongoDbAdapter<E, D> {
     heartbeat: HeartbeatTracker,
     /// A map of response handlers used to await for responses from the remote servers.
     responses: Arc<Mutex<ResponseHandlers<Item>>>,
+
+    ev_stream_task: OnceLock<AbortHandle>,
+    hb_task: OnceLock<AbortHandle>,
 }
 
 impl<E, D> DefinedAdapter for CustomMongoDbAdapter<E, D> {}
 impl<E: SocketEmitter, D: Driver> CoreAdapter<E> for CustomMongoDbAdapter<E, D> {
     type Error = Error<D>;
     type State = MongoDbAdapterCtr<D>;
-    type AckStream = Either<E::AckStream, AckStream<E, ChanStream<Item>, Item>>;
+    type AckStream = Either<E::AckStream, AckStream<E, DropStream<ChanStream<Item>, Item>, Item>>;
     type InitRes = InitRes<D>;
 
     fn new(state: &Self::State, local: CoreLocalAdapter<E>) -> Self {
@@ -342,14 +351,25 @@ impl<E: SocketEmitter, D: Driver> CoreAdapter<E> for CustomMongoDbAdapter<E, D> 
             config: state.config.clone(),
             heartbeat: HeartbeatTracker::new(state.config.hb_timeout),
             responses: Arc::new(Mutex::new(HashMap::new())),
+            ev_stream_task: OnceLock::new(),
+            hb_task: OnceLock::new(),
         }
     }
 
     fn init(self: Arc<Self>, on_success: impl FnOnce() + Send + 'static) -> Self::InitRes {
         let fut = async move {
             let stream = self.driver.watch(self.uid, self.local.path()).await?;
-            tokio::spawn(self.clone().handle_ev_stream(stream));
-            tokio::spawn(heartbeat_loop(self.clone(), self.config.hb_interval));
+            let ev_stream_task = tokio::spawn(self.clone().handle_ev_stream(stream)).abort_handle();
+            assert!(
+                self.ev_stream_task.set(ev_stream_task).is_ok(),
+                "Adapter::init should be called only once"
+            );
+            let hb_task =
+                tokio::spawn(heartbeat_loop(self.clone(), self.config.hb_interval)).abort_handle();
+            assert!(
+                self.hb_task.set(hb_task).is_ok(),
+                "Adapter::init should be called only once"
+            );
 
             // Send initial heartbeat when starting.
             self.emit_init_heartbeat().await.map_err(|e| match e {
@@ -360,16 +380,22 @@ impl<E: SocketEmitter, D: Driver> CoreAdapter<E> for CustomMongoDbAdapter<E, D> 
             on_success();
             Ok(())
         };
-        InitRes(Box::pin(fut))
+        InitRes::<D>::new(Box::pin(fut))
     }
 
     async fn close(&self) -> Result<(), Self::Error> {
+        if let Some(hb_task) = self.hb_task.get() {
+            hb_task.abort();
+        }
+        if let Some(ev_stream_task) = self.ev_stream_task.get() {
+            ev_stream_task.abort();
+        }
         Ok(())
     }
 
     /// Get the number of servers by iterating over the node liveness heartbeats.
     async fn server_count(&self) -> Result<u16, Self::Error> {
-        Ok(self.heartbeat.server_count())
+        <Self as RemoteOperations<E>>::server_count(self).await
     }
 
     /// Broadcast a packet to all the servers to send them through their sockets.
@@ -378,13 +404,7 @@ impl<E: SocketEmitter, D: Driver> CoreAdapter<E> for CustomMongoDbAdapter<E, D> 
         packet: Packet,
         opts: BroadcastOptions,
     ) -> Result<(), BroadcastError> {
-        if !opts.is_local(self.uid) {
-            let req = RequestOut::new(self.uid, RequestTypeOut::Broadcast(&packet), &opts);
-            self.send_req(req, None).await.map_err(AdapterError::from)?;
-        }
-
-        self.local.broadcast(packet, opts)?;
-        Ok(())
+        <Self as RemoteOperations<E>>::broadcast(self, packet, opts).await
     }
 
     /// Broadcast a packet to all the servers to send them through their sockets.
@@ -425,15 +445,21 @@ impl<E: SocketEmitter, D: Driver> CoreAdapter<E> for CustomMongoDbAdapter<E, D> 
             let (local, _) = self.local.broadcast_with_ack(packet, opts, timeout);
             return Ok(Either::Left(local));
         }
-        let req = RequestOut::new(self.uid, RequestTypeOut::BroadcastWithAck(&packet), &opts);
+        let req = RequestOut::new(self.uid, RequestTypeOut::BroadcastWithAck(&packet), &opts)
+            .with_ack_timeout(timeout);
         let req_id = req.id;
 
-        let remote_serv_cnt = self.server_count().await?.saturating_sub(1);
+        let remote_serv_cnt = <Self as RemoteOperations<E>>::server_count(self)
+            .await?
+            .saturating_sub(1);
         tracing::trace!(?remote_serv_cnt, "expecting acks from remote servers");
 
         let (tx, rx) = mpsc::channel(self.config.ack_response_buffer + remote_serv_cnt as usize);
         self.responses.lock().unwrap().insert(req_id, tx);
-        self.send_req(req, None).await?;
+        // Built before sending the request, to remove the handler if the send fails or is cancelled.
+        let remote = DropStream::new(ChanStream::new(rx), self.responses.clone(), req_id);
+
+        HeartbeatSender::send_req(self, req, None).await?;
         let (local, _) = self.local.broadcast_with_ack(packet, opts, timeout);
 
         // we wait for the configured ack timeout + the adapter request timeout
@@ -444,7 +470,7 @@ impl<E: SocketEmitter, D: Driver> CoreAdapter<E> for CustomMongoDbAdapter<E, D> 
 
         Ok(Either::Right(AckStream::new(
             local,
-            ChanStream::new(rx),
+            remote,
             decode_mongodb_ack,
             timeout,
             remote_serv_cnt,
@@ -454,39 +480,11 @@ impl<E: SocketEmitter, D: Driver> CoreAdapter<E> for CustomMongoDbAdapter<E, D> 
     }
 
     async fn disconnect_socket(&self, opts: BroadcastOptions) -> Result<(), BroadcastError> {
-        if !opts.is_local(self.uid) {
-            let req = RequestOut::new(self.uid, RequestTypeOut::DisconnectSockets, &opts);
-            self.send_req(req, None).await.map_err(AdapterError::from)?;
-        }
-        self.local
-            .disconnect_socket(opts)
-            .map_err(BroadcastError::Socket)?;
-
-        Ok(())
+        <Self as RemoteOperations<E>>::disconnect_socket(self, opts).await
     }
 
     async fn rooms(&self, opts: BroadcastOptions) -> Result<Vec<Room>, Self::Error> {
-        if opts.is_local(self.uid) {
-            return Ok(self.local.rooms(opts).into_iter().collect());
-        }
-        let req = RequestOut::new(self.uid, RequestTypeOut::AllRooms, &opts);
-        let req_id = req.id;
-
-        // First get the remote stream because mongodb might send
-        // the responses before subscription is done.
-        let stream = self
-            .get_res::<()>(req_id, ResponseTypeId::AllRooms, opts.server_id)
-            .await?;
-        self.send_req(req, opts.server_id).await?;
-        let local = self.local.rooms(opts);
-        let rooms = stream
-            .filter_map(|item| future::ready(item.into_rooms()))
-            .fold(local, |mut acc, item| async move {
-                acc.extend(item);
-                acc
-            })
-            .await;
-        Ok(Vec::from_iter(rooms))
+        <Self as RemoteOperations<E>>::rooms(self, opts).await
     }
 
     async fn add_sockets(
@@ -494,13 +492,7 @@ impl<E: SocketEmitter, D: Driver> CoreAdapter<E> for CustomMongoDbAdapter<E, D> 
         opts: BroadcastOptions,
         rooms: impl RoomParam,
     ) -> Result<(), Self::Error> {
-        let rooms: Vec<Room> = rooms.into_room_iter().collect();
-        if !opts.is_local(self.uid) {
-            let req = RequestOut::new(self.uid, RequestTypeOut::AddSockets(&rooms), &opts);
-            self.send_req(req, opts.server_id).await?;
-        }
-        self.local.add_sockets(opts, rooms);
-        Ok(())
+        <Self as RemoteOperations<E>>::add_sockets(self, opts, rooms).await
     }
 
     async fn del_sockets(
@@ -508,39 +500,14 @@ impl<E: SocketEmitter, D: Driver> CoreAdapter<E> for CustomMongoDbAdapter<E, D> 
         opts: BroadcastOptions,
         rooms: impl RoomParam,
     ) -> Result<(), Self::Error> {
-        let rooms: Vec<Room> = rooms.into_room_iter().collect();
-        if !opts.is_local(self.uid) {
-            let req = RequestOut::new(self.uid, RequestTypeOut::DelSockets(&rooms), &opts);
-            self.send_req(req, opts.server_id).await?;
-        }
-        self.local.del_sockets(opts, rooms);
-        Ok(())
+        <Self as RemoteOperations<E>>::del_sockets(self, opts, rooms).await
     }
 
     async fn fetch_sockets(
         &self,
         opts: BroadcastOptions,
     ) -> Result<Vec<RemoteSocketData>, Self::Error> {
-        if opts.is_local(self.uid) {
-            return Ok(self.local.fetch_sockets(opts));
-        }
-        let req = RequestOut::new(self.uid, RequestTypeOut::FetchSockets, &opts);
-        // First get the remote stream because mongodb might send
-        // the responses before subscription is done.
-        let remote = self
-            .get_res::<RemoteSocketData>(req.id, ResponseTypeId::FetchSockets, opts.server_id)
-            .await?;
-
-        self.send_req(req, opts.server_id).await?;
-        let local = self.local.fetch_sockets(opts);
-        let sockets = remote
-            .filter_map(|item| future::ready(item.into_fetch_sockets()))
-            .fold(local, |mut acc, item| async move {
-                acc.extend(item);
-                acc
-            })
-            .await;
-        Ok(sockets)
+        <Self as RemoteOperations<E>>::fetch_sockets(self, opts).await
     }
 
     fn get_local(&self) -> &CoreLocalAdapter<E> {
@@ -561,18 +528,15 @@ impl<E: SocketEmitter, D: Driver> CustomMongoDbAdapter<E, D> {
                     ..
                 }) if target.is_none_or(|id| id == self.uid) => {
                     tracing::debug!(?target, "request header");
-                    if let Err(e) = self.recv_req(data).await {
-                        tracing::warn!("error receiving request from driver: {e}");
+                    if let Err(e) = self.recv_item(data) {
+                        tracing::warn!(%e, "error receiving request from driver");
                     }
                 }
                 Ok(Item {
                     header: ItemHeader::Req { target, .. },
                     ..
                 }) => {
-                    tracing::debug!(
-                        ?target,
-                        "receiving request which is not for us, skipping..."
-                    );
+                    tracing::debug!(?target, "receiving request which is not for us, skipping");
                 }
                 Ok(
                     item @ Item {
@@ -584,198 +548,24 @@ impl<E: SocketEmitter, D: Driver> CustomMongoDbAdapter<E, D> {
                     let handlers = self.responses.lock().unwrap();
                     if let Some(tx) = handlers.get(&request) {
                         if let Err(e) = tx.try_send(item) {
-                            tracing::warn!("error sending response to handler: {e}");
+                            tracing::warn!(%e, "error sending response to handler");
                         }
                     } else {
                         tracing::warn!(?request, ?handlers, "could not find req handler");
                     }
                 }
                 Err(e) => {
-                    tracing::warn!("error receiving event from driver: {e}");
+                    tracing::warn!(%e, "error receiving event from driver");
                 }
             }
         }
     }
 
-    async fn recv_req(self: &Arc<Self>, req: Vec<u8>) -> Result<(), Error<D>> {
+    /// Decode a request received from the driver and handle it.
+    fn recv_item(self: &Arc<Self>, req: Vec<u8>) -> Result<(), Error<D>> {
         let req = rmp_serde::from_slice::<RequestIn>(&req)?;
-        tracing::trace!(?req, "incoming request");
-        match (req.r#type, req.opts) {
-            (RequestTypeIn::Broadcast(p), Some(opts)) => self.recv_broadcast(opts, p),
-            (RequestTypeIn::BroadcastWithAck(p), Some(opts)) => self
-                .clone()
-                .recv_broadcast_with_ack(req.node_id, req.id, p, opts),
-            (RequestTypeIn::DisconnectSockets, Some(opts)) => self.recv_disconnect_sockets(opts),
-            (RequestTypeIn::AllRooms, Some(opts)) => self.recv_rooms(req.node_id, req.id, opts),
-            (RequestTypeIn::AddSockets(rooms), Some(opts)) => self.recv_add_sockets(opts, rooms),
-            (RequestTypeIn::DelSockets(rooms), Some(opts)) => self.recv_del_sockets(opts, rooms),
-            (RequestTypeIn::FetchSockets, Some(opts)) => {
-                self.recv_fetch_sockets(req.node_id, req.id, opts)
-            }
-            req_type @ (RequestTypeIn::Heartbeat | RequestTypeIn::InitHeartbeat, _) => {
-                self.recv_heartbeat(&self.heartbeat, req_type.0, req.node_id)
-            }
-            _ => (),
-        }
+        <Self as RemoteRequestHandler<E>>::recv_req(self, req);
         Ok(())
-    }
-
-    fn recv_broadcast(&self, opts: BroadcastOptions, packet: Packet) {
-        tracing::trace!(?opts, "incoming broadcast");
-        if let Err(e) = self.local.broadcast(packet, opts) {
-            let ns = self.local.path();
-            tracing::warn!(?self.uid, ?ns, "remote request broadcast handler: {:?}", e);
-        }
-    }
-
-    fn recv_disconnect_sockets(&self, opts: BroadcastOptions) {
-        if let Err(e) = self.local.disconnect_socket(opts) {
-            let ns = self.local.path();
-            tracing::warn!(
-                ?self.uid,
-                ?ns,
-                "remote request disconnect sockets handler: {:?}",
-                e
-            );
-        }
-    }
-
-    fn recv_broadcast_with_ack(
-        self: Arc<Self>,
-        origin: Uid,
-        req_id: Sid,
-        packet: Packet,
-        opts: BroadcastOptions,
-    ) {
-        let (stream, count) = self.local.broadcast_with_ack(packet, opts, None);
-        tokio::spawn(async move {
-            let on_err = |err| {
-                let ns = self.local.path();
-                tracing::warn!(
-                    ?self.uid,
-                    ?ns,
-                    "remote request broadcast with ack handler errors: {:?}",
-                    err
-                );
-            };
-            // First send the count of expected acks to the server that sent the request.
-            // This is used to keep track of the number of expected acks.
-            let res = Response {
-                r#type: ResponseType::<()>::BroadcastAckCount(count),
-                node_id: self.uid,
-            };
-            if let Err(err) = self.send_res(req_id, origin, res).await {
-                on_err(err);
-                return;
-            }
-
-            // Then send the acks as they are received.
-            futures_util::pin_mut!(stream);
-            while let Some(ack) = stream.next().await {
-                let res = Response {
-                    r#type: ResponseType::BroadcastAck(ack),
-                    node_id: self.uid,
-                };
-                if let Err(err) = self.send_res(req_id, origin, res).await {
-                    on_err(err);
-                    return;
-                }
-            }
-        });
-    }
-
-    fn recv_rooms(&self, origin: Uid, req_id: Sid, opts: BroadcastOptions) {
-        let rooms = self.local.rooms(opts);
-        let res = Response {
-            r#type: ResponseType::<()>::AllRooms(rooms),
-            node_id: self.uid,
-        };
-        let fut = self.send_res(req_id, origin, res);
-        let ns = self.local.path().clone();
-        let uid = self.uid;
-        tokio::spawn(async move {
-            if let Err(err) = fut.await {
-                tracing::warn!(?uid, ?ns, "remote request rooms handler: {:?}", err);
-            }
-        });
-    }
-
-    fn recv_add_sockets(&self, opts: BroadcastOptions, rooms: Vec<Room>) {
-        self.local.add_sockets(opts, rooms);
-    }
-
-    fn recv_del_sockets(&self, opts: BroadcastOptions, rooms: Vec<Room>) {
-        self.local.del_sockets(opts, rooms);
-    }
-    fn recv_fetch_sockets(&self, origin: Uid, req_id: Sid, opts: BroadcastOptions) {
-        let sockets = self.local.fetch_sockets(opts);
-        let res = Response {
-            node_id: self.uid,
-            r#type: ResponseType::FetchSockets(sockets),
-        };
-        let fut = self.send_res(req_id, origin, res);
-        let ns = self.local.path().clone();
-        let uid = self.uid;
-        tokio::spawn(async move {
-            if let Err(err) = fut.await {
-                tracing::warn!(?uid, ?ns, "remote request fetch sockets handler: {:?}", err);
-            }
-        });
-    }
-
-    /// Send a response to the node that sent the request.
-    fn send_res<T: Serialize + fmt::Debug>(
-        &self,
-        req_id: Sid,
-        req_origin: Uid,
-        res: Response<T>,
-    ) -> impl Future<Output = Result<(), Error<D>>> + Send + 'static {
-        tracing::trace!(?res, "sending response for {req_id} req to {req_origin}");
-        let driver = self.driver.clone();
-        let head = ItemHeader::Res {
-            request: req_id,
-            target: req_origin,
-        };
-        let res = self.new_packet(head, &res);
-
-        async move {
-            driver.emit(&res?).await.map_err(Error::from_driver)?;
-            Ok(())
-        }
-    }
-
-    /// Await for all the responses from the remote servers.
-    /// If the target node is specified, only await for the response from that node.
-    async fn get_res<T: DeserializeOwned + fmt::Debug>(
-        &self,
-        req_id: Sid,
-        response_type: ResponseTypeId,
-        target: Option<Uid>,
-    ) -> Result<impl Stream<Item = Response<T>>, Error<D>> {
-        // Check for specific target node
-        let remote_serv_cnt = if target.is_none() {
-            self.server_count().await?.saturating_sub(1) as usize
-        } else {
-            1
-        };
-        let (tx, rx) = mpsc::channel(std::cmp::max(remote_serv_cnt, 1));
-        self.responses.lock().unwrap().insert(req_id, tx);
-        let stream = ChanStream::new(rx)
-            .filter_map(|Item { header, data, .. }| {
-                let data = match rmp_serde::from_slice::<Response<T>>(&data) {
-                    Ok(data) => Some(data),
-                    Err(e) => {
-                        tracing::warn!(header = ?header, "error decoding response: {e}");
-                        None
-                    }
-                };
-                future::ready(data)
-            })
-            .filter(move |item| future::ready(ResponseTypeId::from(&item.r#type) == response_type))
-            .take(remote_serv_cnt)
-            .take_until(tokio::time::sleep(self.config.request_timeout));
-        let stream = DropStream::new(stream, self.responses.clone(), req_id);
-        Ok(stream)
     }
 
     fn new_packet(&self, head: ItemHeader, data: &impl Serialize) -> Result<Item, Error<D>> {
@@ -786,6 +576,63 @@ impl<E: SocketEmitter, D: Driver> CustomMongoDbAdapter<E, D> {
             MessageExpirationStrategy::TtlIndex(_) => Ok(Item::new_ttl(head, data, uid, ns)?),
             MessageExpirationStrategy::CappedCollection(_) => Ok(Item::new(head, data, uid, ns)?),
         }
+    }
+}
+
+impl<E: SocketEmitter, D: Driver> RemoteOperations<E> for CustomMongoDbAdapter<E, D> {
+    type Error = Error<D>;
+
+    fn local(&self) -> &CoreLocalAdapter<E> {
+        &self.local
+    }
+
+    fn uid(&self) -> Uid {
+        self.uid
+    }
+
+    async fn server_count(&self) -> Result<u16, Self::Error> {
+        Ok(self.heartbeat.server_count())
+    }
+
+    async fn send_req(&self, req: RequestOut<'_>, target: Option<Uid>) -> Result<(), Error<D>> {
+        HeartbeatSender::send_req(self, req, target).await
+    }
+
+    /// Await for all the responses from the remote servers.
+    /// If the target node is specified, only await for the response from that node.
+    async fn get_res<T: DeserializeOwned + fmt::Debug + Send + 'static>(
+        &self,
+        req_id: Sid,
+        response_type: ResponseTypeId,
+        target: Option<Uid>,
+    ) -> Result<impl Stream<Item = Response<T>> + Send, Error<D>> {
+        // Check for specific target node
+        let remote_serv_cnt = if target.is_none() {
+            <Self as RemoteOperations<E>>::server_count(self)
+                .await?
+                .saturating_sub(1) as usize
+        } else {
+            1
+        };
+        let rx = insert_response_handler(&self.responses, req_id, remote_serv_cnt);
+        let stream = ChanStream::new(rx).filter_map(|Item { header, data, .. }| {
+            let data = match rmp_serde::from_slice::<Response<T>>(&data) {
+                Ok(data) => Some(data),
+                Err(e) => {
+                    tracing::warn!(?header, %e, "error decoding response");
+                    None
+                }
+            };
+            future::ready(data)
+        });
+        Ok(wait_responses(
+            stream,
+            self.responses.clone(),
+            req_id,
+            response_type,
+            remote_serv_cnt,
+            self.config.request_timeout,
+        ))
     }
 }
 
@@ -806,30 +653,211 @@ impl<E: SocketEmitter, D: Driver> HeartbeatSender for CustomMongoDbAdapter<E, D>
     }
 }
 
+impl<E: SocketEmitter, D: Driver> RemoteRequestHandler<E> for CustomMongoDbAdapter<E, D> {
+    type Error = Error<D>;
+
+    fn local(&self) -> &CoreLocalAdapter<E> {
+        &self.local
+    }
+
+    /// Send a response to the node that sent the request.
+    fn send_res<T: Serialize + fmt::Debug + Send + 'static>(
+        &self,
+        req_id: Sid,
+        req_origin: Uid,
+        res: Response<T>,
+    ) -> impl Future<Output = Result<(), Error<D>>> + Send + 'static {
+        tracing::trace!(%req_id, %req_origin, ?res, "sending response");
+        let driver = self.driver.clone();
+        let head = ItemHeader::Res {
+            request: req_id,
+            target: req_origin,
+        };
+        let res = self.new_packet(head, &res);
+
+        async move {
+            driver.emit(&res?).await.map_err(Error::from_driver)?;
+            Ok(())
+        }
+    }
+
+    fn recv_heartbeat(self: &Arc<Self>, req_type: RequestTypeIn, origin: Uid) {
+        HeartbeatSender::recv_heartbeat(self, &self.heartbeat, req_type, origin);
+    }
+}
+
 /// The result of the init future.
-#[must_use = "futures do nothing unless you `.await` or poll them"]
-pub struct InitRes<D: Driver>(futures_core::future::BoxFuture<'static, Result<(), D::Error>>);
-
-impl<D: Driver> Future for InitRes<D> {
-    type Output = Result<(), D::Error>;
-
-    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        self.0.as_mut().poll(cx)
-    }
-}
-impl<D: Driver> Spawnable for InitRes<D> {
-    fn spawn(self) {
-        tokio::spawn(async move {
-            if let Err(e) = self.0.await {
-                tracing::error!("error initializing adapter: {e}");
-            }
-        });
-    }
-}
+pub type InitRes<D> = CoreInitRes<<D as Driver>::Error>;
 
 fn decode_mongodb_ack<E: DeserializeOwned + fmt::Debug>(
     item: Item,
 ) -> Result<Response<E>, Box<dyn std::error::Error + Send>> {
     rmp_serde::from_slice::<Response<E>>(&item.data)
         .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send>)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        pin::Pin,
+        task::{Context, Poll},
+        time::Duration,
+    };
+
+    use futures_core::{FusedStream, Stream};
+    use serde::{Deserialize, Serialize};
+    use socketioxide_core::{
+        Sid, Str, Uid, Value,
+        adapter::errors::SocketError,
+        adapter::{
+            BroadcastFlags, BroadcastIter, BroadcastOptions, CoreAdapter, CoreLocalAdapter,
+            RemoteSocketData, SocketEmitter,
+        },
+        packet::Packet,
+        parser::Parse,
+    };
+    use socketioxide_parser_common::CommonParser;
+
+    use super::*;
+
+    struct StubEmitter(Str);
+    struct StubAckStream;
+    impl Stream for StubAckStream {
+        type Item = (Sid, Result<Value, StubAckError>);
+        fn poll_next(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+            Poll::Ready(None)
+        }
+    }
+    impl FusedStream for StubAckStream {
+        fn is_terminated(&self) -> bool {
+            true
+        }
+    }
+    #[derive(Debug, Serialize, Deserialize)]
+    struct StubAckError;
+    impl fmt::Display for StubAckError {
+        fn fmt(&self, _: &mut fmt::Formatter<'_>) -> fmt::Result {
+            Ok(())
+        }
+    }
+    impl std::error::Error for StubAckError {}
+
+    impl SocketEmitter for StubEmitter {
+        type AckError = StubAckError;
+        type AckStream = StubAckStream;
+        fn get_all_sids(&self, _: impl Fn(&Sid) -> bool) -> Vec<Sid> {
+            vec![]
+        }
+        fn get_remote_sockets(&self, _: BroadcastIter<'_>) -> Vec<RemoteSocketData> {
+            vec![]
+        }
+        fn send_many(&self, _: BroadcastIter<'_>, _: Value) -> Result<(), Vec<SocketError>> {
+            Ok(())
+        }
+        fn send_many_volatile(&self, _: BroadcastIter<'_>, _: Value) {}
+        fn send_many_with_ack(
+            &self,
+            _: BroadcastIter<'_>,
+            _: Packet,
+            _: Option<Duration>,
+        ) -> (Self::AckStream, u32) {
+            (StubAckStream, 0)
+        }
+        fn disconnect_many(&self, _: Vec<Sid>) -> Result<(), Vec<SocketError>> {
+            Ok(())
+        }
+        fn path(&self) -> &Str {
+            &self.0
+        }
+        fn parser(&self) -> impl Parse {
+            CommonParser
+        }
+        fn server_id(&self) -> Uid {
+            Uid::ZERO
+        }
+        fn ack_timeout(&self) -> Duration {
+            Duration::from_secs(5)
+        }
+    }
+
+    /// What the driver does when the adapter sends a request.
+    #[derive(Debug, Clone, Copy)]
+    enum Mode {
+        Success,
+        Fail,
+        Hang,
+    }
+
+    impl Mode {
+        async fn run(self) -> Result<(), std::io::Error> {
+            match self {
+                Mode::Success => Ok(()),
+                Mode::Fail => Err(std::io::Error::other("backend is down")),
+                Mode::Hang => std::future::pending().await,
+            }
+        }
+    }
+
+    #[derive(Clone)]
+    struct StubDriver(Mode);
+    impl Driver for StubDriver {
+        type Error = std::io::Error;
+        type EvStream = futures_util::stream::Empty<Result<Item, Self::Error>>;
+
+        async fn watch(&self, _: Uid, _: &str) -> Result<Self::EvStream, Self::Error> {
+            Ok(futures_util::stream::empty())
+        }
+        async fn emit(&self, _: &Item) -> Result<(), Self::Error> {
+            self.0.run().await
+        }
+    }
+
+    fn adapter(mode: Mode) -> CustomMongoDbAdapter<StubEmitter, StubDriver> {
+        let state =
+            MongoDbAdapterCtr::new_with_driver(StubDriver(mode), MongoDbAdapterConfig::default());
+        CoreAdapter::new(&state, CoreLocalAdapter::new(StubEmitter(Str::from("/"))))
+    }
+
+    // `broadcast_with_ack` registers a response handler before publishing its request.
+    // The handler must be removed when the request can't be sent, otherwise each failed
+    // publish (e.g. during a backend outage) leaks one entry for the lifetime of the namespace.
+    fn packet() -> Packet {
+        Packet::event(Str::from("/"), Value::Str(Str::from("[\"event\"]"), None))
+    }
+
+    fn opts() -> BroadcastOptions {
+        let mut opts = BroadcastOptions::default();
+        opts.add_flag(BroadcastFlags::Broadcast);
+        opts
+    }
+
+    #[tokio::test]
+    async fn failed_request_removes_the_response_handler() {
+        let adapter = adapter(Mode::Fail);
+        let res = adapter.broadcast_with_ack(packet(), opts(), None).await;
+        assert!(matches!(res, Err(Error::Driver(_))));
+        assert!(adapter.responses.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn cancelled_request_removes_the_response_handler() {
+        let adapter = adapter(Mode::Hang);
+        let fut = adapter.broadcast_with_ack(packet(), opts(), None);
+        let res = tokio::time::timeout(Duration::from_millis(10), fut).await;
+        assert!(res.is_err());
+        assert!(adapter.responses.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn response_handler_lives_as_long_as_the_stream() {
+        let adapter = adapter(Mode::Success);
+        let stream = adapter
+            .broadcast_with_ack(packet(), opts(), None)
+            .await
+            .map_err(|_| "broadcast should succeed")
+            .unwrap();
+        assert_eq!(adapter.responses.lock().unwrap().len(), 1);
+        drop(stream);
+        assert!(adapter.responses.lock().unwrap().is_empty());
+    }
 }

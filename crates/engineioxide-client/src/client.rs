@@ -147,7 +147,7 @@ impl<S: TransportSvc> Client<S> {
 impl<S: TransportSvc> Stream for Client<S> {
     type Item = Result<EioEvent, ClientError>;
 
-    #[tracing::instrument(skip(cx))]
+    #[tracing::instrument(skip(cx), fields(sid = %self.sid()))]
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         match ready!(self.as_mut().poll_next_inner(cx)) {
             Some(Ok(item)) => Poll::Ready(Some(Ok(item))),
@@ -293,7 +293,7 @@ impl<S: TransportSvc> Client<S> {
 impl<S: TransportSvc> Sink<EioEvent> for Client<S> {
     type Error = ClientError;
 
-    #[tracing::instrument(level = Level::TRACE, skip(cx), ret)]
+    #[tracing::instrument(level = Level::TRACE, skip(cx), fields(sid = %self.sid()), ret)]
     fn poll_ready(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
         match self.state {
             // while upgrading, the sink drives the probe: the write completes
@@ -308,7 +308,7 @@ impl<S: TransportSvc> Sink<EioEvent> for Client<S> {
         }
     }
 
-    #[tracing::instrument(level = Level::TRACE, ret)]
+    #[tracing::instrument(level = Level::TRACE, fields(sid = %self.sid()), ret)]
     fn start_send(mut self: Pin<&mut Self>, event: EioEvent) -> Result<(), Self::Error> {
         if let Some(packet) = event.into() {
             self.as_mut()
@@ -320,7 +320,7 @@ impl<S: TransportSvc> Sink<EioEvent> for Client<S> {
         Ok(())
     }
 
-    #[tracing::instrument(level = Level::TRACE, skip(cx), ret)]
+    #[tracing::instrument(level = Level::TRACE, skip(cx), fields(sid = %self.sid()), ret)]
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
         let res = ready!(self.as_mut().project().transport.poll_flush(cx));
         if let Err(err) = &res {
@@ -329,7 +329,7 @@ impl<S: TransportSvc> Sink<EioEvent> for Client<S> {
         Poll::Ready(res)
     }
 
-    #[tracing::instrument(level = Level::TRACE, skip(cx), ret)]
+    #[tracing::instrument(level = Level::TRACE, skip(cx), fields(sid = %self.sid()), ret)]
     fn poll_close(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
         let proj = self.project();
         match *proj.state {

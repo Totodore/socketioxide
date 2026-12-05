@@ -1,12 +1,11 @@
 [package]
 name = "engineioxide-core"
 description = "Engineioxide core types and utilities"
-version = "0.2.2"
+version = "0.2.3"
 edition.workspace = true
 rust-version.workspace = true
 authors.workspace = true
 repository.workspace = true
-homepage.workspace = true
 keywords.workspace = true
 categories.workspace = true
 license.workspace = true
@@ -30,12 +29,11 @@ memchr = { version = "2.7", optional = true }
 http-body-util = { workspace = true, optional = true }
 
 # Tracing
-tracing = { workspace = true, optional = true }
+tracing.workspace = true
 
 
 [features]
 v3 = ["dep:memchr", "dep:itoa", "dep:http-body-util"]
-tracing = ["dep:tracing"]
 
 [dev-dependencies]
 http-body-util.workspace = true

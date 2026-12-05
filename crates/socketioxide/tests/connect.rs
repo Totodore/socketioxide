@@ -1,12 +1,19 @@
+mod fixture;
 mod utils;
 
 use bytes::Bytes;
 use engineioxide::Packet::*;
 use serde::Serialize;
-use socketioxide::{SendError, SocketError, SocketIo, extract::SocketRef, handler::ConnectHandler};
+use socketioxide::{
+    SendError, SocketError, SocketIo,
+    extract::{AckSender, SocketRef},
+    handler::ConnectHandler,
+};
 use socketioxide_core::{Value, packet::Packet, parser::Parse};
 use socketioxide_parser_common::CommonParser;
 use tokio::sync::mpsc;
+
+use fixture::{create_server, create_ws_connection};
 
 fn create_msg(ns: &'static str, event: &str, data: impl Serialize) -> engineioxide::Packet {
     let packet = Packet::event(ns, CommonParser.encode_value(&data, Some(event)).unwrap());
@@ -20,6 +27,12 @@ async fn timeout_rcv<T: std::fmt::Debug>(srx: &mut tokio::sync::mpsc::Receiver<T
         .await
         .unwrap()
         .unwrap()
+}
+
+async fn timeout_rcv_opt<T>(
+    srx: &mut tokio::sync::mpsc::Receiver<T>,
+) -> Result<Option<T>, tokio::time::error::Elapsed> {
+    tokio::time::timeout(std::time::Duration::from_millis(10), srx.recv()).await
 }
 
 #[tokio::test]
@@ -229,4 +242,144 @@ async fn remove_ns_from_disconnect_handler() {
     let (_stx, mut _srx) = io.new_dummy_sock("/test2", ()).await;
     let elapsed = tokio::time::timeout(std::time::Duration::from_millis(200), rx.recv()).await;
     assert!(elapsed.is_err() || elapsed.unwrap().is_none());
+}
+
+/// A client sending the same CONNECT packet twice must not get a second socket.
+#[tokio::test]
+async fn duplicate_connect_packet() {
+    let (_svc, io) = SocketIo::new_svc();
+    let (connect_tx, mut connect_rx) = mpsc::channel::<socketioxide::socket::Sid>(10);
+    let (disconnect_tx, mut disconnect_rx) = mpsc::channel::<()>(10);
+
+    io.ns("/", async move |s: SocketRef| {
+        connect_tx.try_send(s.id).unwrap();
+        s.join("room1");
+        let disconnect_tx = disconnect_tx.clone();
+        s.on_disconnect(async move || {
+            disconnect_tx.try_send(()).unwrap();
+        });
+    });
+
+    let (stx, mut srx) = io.new_dummy_sock("/", ()).await;
+    let sid = timeout_rcv(&mut connect_rx).await;
+    let connect_ack = timeout_rcv(&mut srx).await;
+    assert!(matches!(connect_ack, Message(ref msg) if msg.starts_with('0')));
+
+    stx.try_send(Message("0".into())).unwrap();
+    stx.try_send(Message("0{}".into())).unwrap();
+
+    // No second connect handler call, no second ack and the first socket is still alive.
+    assert_err!(timeout_rcv_opt(&mut connect_rx).await);
+    assert_err!(timeout_rcv_opt(&mut srx).await);
+    assert_err!(disconnect_rx.try_recv());
+    assert!(io.get_socket(sid).is_some());
+    assert_eq!(io.to("room1").sockets().len(), 1);
+
+    // The socket still receives events.
+    let (tx, mut rx) = mpsc::channel::<()>(1);
+    io.get_socket(sid).unwrap().on("test", async move || {
+        tx.try_send(()).unwrap();
+    });
+    stx.try_send(create_msg("/", "test", ())).unwrap();
+    timeout_rcv(&mut rx).await;
+}
+
+/// A connect middleware can watch the connection with [`Socket::closed`] and
+/// [`Socket::is_closed`] to stop as soon as the client leaves.
+///
+/// [`Socket::closed`]: socketioxide::socket::Socket::closed
+/// [`Socket::is_closed`]: socketioxide::socket::Socket::is_closed
+#[tokio::test]
+async fn closed_in_middleware() {
+    let (svc, io) = create_server().await;
+    let (tx, mut rx) = mpsc::channel::<bool>(2);
+
+    let middleware = async move |s: SocketRef| {
+        tx.try_send(s.is_closed()).unwrap();
+        s.closed().await;
+        tx.try_send(s.is_closed()).unwrap();
+        Err::<(), _>("client gone")
+    };
+    io.ns("/", { async || () }.with(middleware));
+
+    let ws = create_ws_connection(&svc).await;
+    assert!(!timeout_rcv(&mut rx).await);
+    // The middleware is still waiting for the connection to be closed.
+    assert_err!(timeout_rcv_opt(&mut rx).await);
+
+    drop(ws);
+    let closed = tokio::time::timeout(std::time::Duration::from_millis(200), rx.recv()).await;
+    assert!(closed.expect("timeout: `closed` did not resolve").unwrap());
+}
+
+/// [`Socket::closed`] follows the connection and not the namespace:
+/// a namespace disconnection does not resolve it.
+///
+/// [`Socket::closed`]: socketioxide::socket::Socket::closed
+#[tokio::test]
+async fn closed_follows_the_connection() {
+    let (svc, io) = create_server().await;
+    let (tx, mut rx) = mpsc::channel::<SocketRef>(1);
+
+    io.ns("/", async move |s: SocketRef| tx.try_send(s).unwrap());
+
+    let ws = create_ws_connection(&svc).await;
+    let s = timeout_rcv(&mut rx).await;
+    assert!(s.connected());
+    assert!(!s.is_closed());
+
+    // The socket leaves the namespace but the client keeps the connection open.
+    s.clone().disconnect().unwrap();
+    assert!(!s.connected());
+    let closed = tokio::time::timeout(std::time::Duration::from_millis(50), s.closed()).await;
+    assert_err!(closed);
+    assert!(!s.is_closed());
+
+    drop(ws);
+    tokio::time::timeout(std::time::Duration::from_millis(200), s.closed())
+        .await
+        .expect("timeout: `closed` did not resolve");
+    assert!(s.is_closed());
+}
+
+/// A client may emit as soon as it reads the connect packet: a handler registered by the
+/// connect handler before its first await point must get this event.
+/// See <https://github.com/Totodore/socketioxide/issues/828>.
+#[tokio::test]
+async fn event_sent_on_connect_packet_reaches_handler() {
+    use fixture::send_req;
+    use http::Method;
+
+    let (svc, io) = SocketIo::new_svc();
+    io.ns("/", async |s: SocketRef| {
+        s.on("ping", async |ack: AckSender| {
+            ack.send("pong").ok();
+        });
+    });
+
+    // The client is a task of its own: on this current thread runtime, the connect packet
+    // wakes it up before any task spawned once the packet is queued.
+    let client = tokio::spawn(async move {
+        let open = send_req(&svc, "transport=polling".into(), Method::GET, None).await;
+        let open: serde_json::Value = serde_json::from_str(&open).unwrap();
+        let params = format!("transport=polling&sid={}", open["sid"].as_str().unwrap());
+
+        send_req(&svc, params.clone(), Method::POST, Some("40".into())).await;
+        let connect = send_req(&svc, params.clone(), Method::GET, None).await;
+        assert!(connect.starts_with("0{"), "connect packet: {connect}");
+
+        let ping = r#"421["ping"]"#.to_string();
+        send_req(&svc, params.clone(), Method::POST, Some(ping)).await;
+        // Poll until the ack: the server may send other packets first, like a heartbeat.
+        loop {
+            let packets = send_req(&svc, params.clone(), Method::GET, None).await;
+            if packets.contains(r#"31["pong"]"#) {
+                break;
+            }
+        }
+    });
+
+    let ack = tokio::time::timeout(std::time::Duration::from_millis(200), client).await;
+    ack.expect("the event sent on the connect packet was dropped")
+        .unwrap();
 }

@@ -6,7 +6,7 @@ use std::{
     task::{Context, Poll, Waker, ready},
 };
 
-use engineioxide_core::Packet;
+use engineioxide_core::{Packet, Sid};
 use futures_core::Stream;
 use futures_util::{
     Sink,
@@ -132,6 +132,11 @@ pub enum UpgradeError {
 }
 
 impl<S: TransportSvc> UpgradingTransport<S> {
+    /// The engine.io session id of the upgraded session.
+    pub(super) fn sid(&self) -> Sid {
+        self.polling.sid()
+    }
+
     pub(super) fn new(polling: PollingTransport<S>, websocket: WsTransport<S>) -> Self {
         Self {
             polling,
@@ -163,7 +168,7 @@ impl<S: TransportSvc> UpgradingTransport<S> {
             ..
         } = self;
         if let Some(err) = upgrade_error {
-            tracing::debug!("upgrade failed ({err}), falling back to polling");
+            tracing::debug!(sid = %polling.sid(), %err, "upgrade failed, falling back to polling");
         }
         polling.resume();
         polling
@@ -247,12 +252,12 @@ impl<S: TransportSvc> UpgradingTransport<S> {
                 Err(UpgradeError::Recoverable(err)) => {
                     // a failed upgrade handshake never kills the session: close
                     // the websocket before falling back to polling.
-                    tracing::warn!("websocket upgrade probe failed: {err}");
+                    tracing::warn!(sid = %self.sid(), %err, "websocket upgrade probe failed");
                     *self.as_mut().project().upgrade_error = Some(err);
                     UpgradeHandshakeState::ClosingWs
                 }
             };
-            tracing::trace!(?next, "upgrade handshake step");
+            tracing::trace!(sid = %self.sid(), ?next, "upgrade handshake step");
             *self.as_mut().project().upgrade = next;
             // the other side may be waiting on the step that just completed
             ArcWake::wake_by_ref(&wakers);
@@ -264,7 +269,7 @@ impl<S: TransportSvc> UpgradingTransport<S> {
     /// A websocket failure is [`UpgradeError::Recoverable`] (the session
     /// continues over polling), a polling failure is
     /// [`UpgradeError::Unrecoverable`] (the session is over).
-    #[tracing::instrument(level = Level::TRACE, skip_all, ret)]
+    #[tracing::instrument(level = Level::TRACE, skip_all, fields(sid = %self.sid()), ret)]
     fn poll_handshake(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -277,6 +282,7 @@ impl<S: TransportSvc> UpgradingTransport<S> {
         }
 
         let upgrade = self.upgrade;
+        let sid = self.sid();
         let this = self.project();
         let mut ws = this.websocket;
         let mut polling = this.polling;
@@ -332,7 +338,7 @@ impl<S: TransportSvc> UpgradingTransport<S> {
             UpgradeHandshakeState::ClosingWs => {
                 // best-effort close: the probe is abandoned either way
                 if let Err(err) = ready!(ws.poll_close(cx)) {
-                    tracing::debug!("error while closing the failed websocket probe: {err}");
+                    tracing::debug!(%sid, %err, "error while closing the failed websocket probe");
                 }
                 Poll::Ready(Ok(UpgradeHandshakeState::Failed))
             }
@@ -431,7 +437,7 @@ impl<S: TransportSvc> Sink<Packet> for UpgradingTransport<S> {
         // closing mid-upgrade: abort the probe first, then close the
         // session over its current (polling) transport.
         if let Err(err) = ready!(self.as_mut().project().websocket.poll_close(cx)) {
-            tracing::debug!("error while closing the websocket probe: {err}");
+            tracing::debug!(sid = %self.sid(), %err, "error while closing the websocket probe");
         }
         self.project()
             .polling

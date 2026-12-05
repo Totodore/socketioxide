@@ -1,12 +1,11 @@
 [package]
 name = "engineioxide"
 description = "Engine IO server implementation as a Tower Service."
-version = "0.17.7"
+version = "0.17.9"
 edition.workspace = true
 rust-version.workspace = true
 authors.workspace = true
 repository.workspace = true
-homepage.workspace = true
 keywords.workspace = true
 categories.workspace = true
 license.workspace = true
@@ -19,7 +18,7 @@ features = ["v3"]
 rustdoc-args = ["--cfg", "docsrs"]
 
 [dependencies]
-engineioxide-core = { path = "../engineioxide-core", version = "0.2.2" }
+engineioxide-core = { path = "../engineioxide-core", version = "0.2.3" }
 bytes.workspace = true
 futures-core.workspace = true
 futures-util.workspace = true
@@ -40,12 +39,11 @@ smallvec.workspace = true
 hyper-util = { workspace = true, features = ["tokio"] }
 
 # Tracing
-tracing = { workspace = true, optional = true }
+tracing.workspace = true
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["macros", "parking_lot"] }
 tracing-subscriber.workspace = true
-hyper = { workspace = true, features = ["server", "http1"] }
 criterion.workspace = true
 axum.workspace = true
 tokio-stream.workspace = true
@@ -53,7 +51,6 @@ tokio-util.workspace = true
 
 [features]
 v3 = ["engineioxide-core/v3"]
-tracing = ["dep:tracing", "engineioxide-core/tracing"]
 __test_harness = []
 
 [[bench]]

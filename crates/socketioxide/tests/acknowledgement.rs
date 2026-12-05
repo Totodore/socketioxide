@@ -93,8 +93,7 @@ pub async fn broadcast_with_ack() {
         let io = io.clone();
         tokio::spawn(async move {
             let (stx, mut srx) = io.new_dummy_sock("/", ()).await;
-            assert_some!(srx.recv().await);
-            assert_some!(srx.recv().await);
+            assert_some!(srx.recv().await); // NS connect packet
             let parser = CommonParser;
             while let Some(msg) = srx.recv().await {
                 let msg = match msg {

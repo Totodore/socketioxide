@@ -5,16 +5,13 @@ edition.workspace = true
 rust-version.workspace = true
 authors.workspace = true
 repository.workspace = true
-homepage.workspace = true
 keywords.workspace = true
 categories.workspace = true
 license.workspace = true
 publish = false
 
 [dependencies]
-socketioxide = { path = "../../crates/socketioxide", default-features = false, features = [
-    "tracing",
-] }
+socketioxide = { path = "../../crates/socketioxide", default-features = false }
 hyper-util = { workspace = true, features = ["tokio"] }
 hyper = { workspace = true, features = ["server", "http1"] }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
@@ -31,3 +28,6 @@ path = "socketioxide.rs"
 v4 = ["socketioxide/v4"]
 v5 = []
 msgpack = ["socketioxide/msgpack"]
+
+[lints]
+workspace = true

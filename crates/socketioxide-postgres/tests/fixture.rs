@@ -3,7 +3,7 @@
 use futures_core::Stream;
 use socketioxide_core::{
     Uid,
-    adapter::remote_packet::{RequestOut, RequestTypeOut},
+    adapter::remote::remote_packet::{RequestOut, RequestTypeOut},
 };
 use socketioxide_postgres::{
     CustomPostgresAdapter, PostgresAdapterConfig, PostgresAdapterCtr,
@@ -380,7 +380,7 @@ impl Driver for StubDriver {
         Ok(())
     }
 
-    async fn close(&self) -> Result<(), Self::Error> {
+    async fn close(&self, _channels: &[&str]) -> Result<(), Self::Error> {
         Ok(())
     }
 }

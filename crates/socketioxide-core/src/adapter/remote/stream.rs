@@ -11,14 +11,14 @@ use std::{
 };
 
 use futures_core::{FusedStream, Stream};
-use futures_util::{StreamExt, stream::TakeUntil};
+use futures_util::{StreamExt, future, stream::TakeUntil};
 use pin_project_lite::pin_project;
 use serde::de::DeserializeOwned;
 use tokio::{sync::mpsc, time};
 
+use super::remote_packet::{Response, ResponseType, ResponseTypeId};
 use crate::Sid;
 use crate::adapter::AckStreamItem;
-use crate::adapter::remote_packet::{Response, ResponseType};
 
 use crate::adapter::SocketEmitter;
 
@@ -148,7 +148,7 @@ where
                         node_id: uid,
                         r#type: ResponseType::BroadcastAckCount(count),
                     }) if *projection.serv_cnt > 0 => {
-                        tracing::trace!(?uid, "receiving broadcast ack count {count}");
+                        tracing::trace!(?uid, count, "receiving broadcast ack count");
                         *projection.ack_cnt += count;
                         *projection.total_ack_cnt += count as usize;
                         *projection.serv_cnt -= 1;
@@ -157,7 +157,7 @@ where
                         node_id: uid,
                         r#type: ResponseType::BroadcastAck((sid, res)),
                     }) if *projection.ack_cnt > 0 => {
-                        tracing::trace!(?uid, "receiving broadcast ack {sid} {:?}", res);
+                        tracing::trace!(%sid, ?uid, ?res, "receiving broadcast ack");
                         *projection.ack_cnt -= 1;
                         return Poll::Ready(Some((sid, res)));
                     }
@@ -165,7 +165,7 @@ where
                         tracing::warn!(?uid, "unexpected response type");
                     }
                     Err(e) => {
-                        tracing::warn!("error decoding ack response: {e}");
+                        tracing::warn!(%e, "error decoding ack response");
                     }
                 },
             }
@@ -217,13 +217,49 @@ impl<E: SocketEmitter, R: Stream, T> fmt::Debug for AckStream<E, R, T> {
     }
 }
 
+/// Register the response channel of a request so responses can be routed to it.
+///
+/// The receiver is returned to be consumed by [`wait_responses`]. The channel is
+/// always big enough to hold at least one response.
+pub fn insert_response_handler<T>(
+    handlers: &Arc<Mutex<ResponseHandlers<T>>>,
+    req_id: Sid,
+    serv_cnt: usize,
+) -> mpsc::Receiver<T> {
+    let (tx, rx) = mpsc::channel(std::cmp::max(serv_cnt, 1));
+    handlers.lock().unwrap().insert(req_id, tx);
+    rx
+}
+
+/// Filter the responses of a request by type, wait for at most `serv_cnt` of them
+/// and stop after `timeout`.
+///
+/// The response handler is removed from the map when the returned stream is dropped.
+pub fn wait_responses<T, D, S>(
+    stream: S,
+    handlers: Arc<Mutex<ResponseHandlers<T>>>,
+    req_id: Sid,
+    response_type: ResponseTypeId,
+    serv_cnt: usize,
+    timeout: Duration,
+) -> impl Stream<Item = Response<D>>
+where
+    S: Stream<Item = Response<D>>,
+{
+    let stream = stream
+        .filter(move |item| future::ready(ResponseTypeId::from(&item.r#type) == response_type))
+        .take(serv_cnt)
+        .take_until(time::sleep(timeout));
+    DropStream::new(stream, handlers, req_id)
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
     use crate::adapter::errors::SocketError;
-    use crate::adapter::remote_packet::{Response, ResponseType};
+    use crate::adapter::remote::remote_packet::{Response, ResponseType};
     use crate::adapter::{AckStreamItem, BroadcastIter, RemoteSocketData, SocketEmitter};
     use crate::packet::Packet;
     use crate::parser::{Parse, test::StubParser};

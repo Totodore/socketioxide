@@ -26,11 +26,7 @@ use errors::{AdapterError, BroadcastError, SocketError};
 
 pub mod errors;
 #[cfg(feature = "remote-adapter")]
-pub mod heartbeat;
-#[cfg(feature = "remote-adapter")]
-pub mod remote_packet;
-#[cfg(feature = "remote-adapter")]
-pub mod stream;
+pub mod remote;
 
 /// A room identifier
 pub type Room = Cow<'static, str>;
@@ -208,6 +204,7 @@ pub trait SocketEmitter: Send + Sync + 'static {
     /// Get all the socket ids in the namespace.
     fn get_all_sids(&self, filter: impl Fn(&Sid) -> bool) -> Vec<Sid>;
     /// Get the socket data that match the list of socket ids.
+    /// The ids of the sockets which are not in the namespace are ignored.
     fn get_remote_sockets(&self, sids: BroadcastIter<'_>) -> Vec<RemoteSocketData>;
     /// Send data to the list of socket ids.
     fn send_many(&self, sids: BroadcastIter<'_>, data: Value) -> Result<(), Vec<SocketError>>;
@@ -497,12 +494,17 @@ impl<E: SocketEmitter> CoreLocalAdapter<E> {
         let mut socket_map = self.sockets.write().unwrap();
         // Here we have to collect sids, because we are going to modify the rooms map.
         let sids = self.apply_opts(&opts, &room_map).collect::<Vec<_>>();
+        if sids.is_empty() {
+            return; // Without this, the rooms would be created empty and never removed.
+        }
+
         for sid in &sids {
             let entry = socket_map.entry(*sid).or_default();
             for room in &rooms {
                 entry.insert(room.clone());
             }
         }
+
         for room in rooms {
             let entry = room_map.entry(room).or_default();
             for sid in &sids {
@@ -568,7 +570,11 @@ impl<E: SocketEmitter> CoreLocalAdapter<E> {
 struct BroadcastRooms<'a> {
     rooms: slice::Iter<'a, Room>,
     rooms_map: &'a HashMap<Room, HashSet<Sid>>,
+    /// The sockets to skip: the excluded ones, and the
+    /// already returned ones when there are several rooms.
     except: HashSet<Sid>,
+    /// A socket can be in several rooms. With a single room there is nothing to track.
+    dedupe: bool,
     flatten_iter: Option<hash_set::Iter<'a, Sid>>,
 }
 impl<'a> BroadcastRooms<'a> {
@@ -581,6 +587,7 @@ impl<'a> BroadcastRooms<'a> {
             rooms: rooms.iter(),
             rooms_map,
             except,
+            dedupe: rooms.len() > 1,
             flatten_iter: None,
         }
     }
@@ -590,6 +597,12 @@ impl Iterator for BroadcastRooms<'_> {
     fn next(&mut self) -> Option<Self::Item> {
         loop {
             match self.flatten_iter.as_mut().and_then(Iterator::next) {
+                Some(sid) if self.dedupe => {
+                    if self.except.insert(*sid) {
+                        return Some(*sid);
+                    }
+                    continue;
+                }
                 Some(sid) if !self.except.contains(sid) => return Some(*sid),
                 Some(_) => continue,
                 None => self.flatten_iter = None,
@@ -602,7 +615,7 @@ impl Iterator for BroadcastRooms<'_> {
 }
 
 impl<E: SocketEmitter> CoreLocalAdapter<E> {
-    /// Applies the given `opts` and return the sockets that match.
+    /// Applies the given `opts` and return the existing sockets that match.
     fn apply_opts<'a>(
         &self,
         opts: &'a BroadcastOptions,
@@ -613,11 +626,10 @@ impl<E: SocketEmitter> CoreLocalAdapter<E> {
         let mut except = get_except_sids(&opts.except, rooms);
         // In case of broadcast flag + if the sender is set,
         // we should not broadcast to it.
-        if is_broadcast {
-            //FIXME(1.88): switch to if let chains when available
-            if let Some(sid) = opts.sid {
-                except.insert(sid);
-            }
+        if let Some(sid) = opts.sid
+            && is_broadcast
+        {
+            except.insert(sid);
         }
 
         if !opts.rooms.is_empty() {
@@ -627,7 +639,18 @@ impl<E: SocketEmitter> CoreLocalAdapter<E> {
             let sids = self.emitter.get_all_sids(|id| !except.contains(id));
             InnerBroadcastIter::GlobalBroadcast(sids.into_iter()).into()
         } else if let Some(id) = opts.sid {
-            InnerBroadcastIter::Single(id).into()
+            // The sockets selected from the rooms or from the namespace are still in it,
+            // but a socket targeted by its id may be gone so we check against the
+            // ns with `get_remote_sockets` that it stills exists
+            if self
+                .emitter
+                .get_remote_sockets(InnerBroadcastIter::Single(id).into())
+                .is_empty()
+            {
+                InnerBroadcastIter::None.into()
+            } else {
+                InnerBroadcastIter::Single(id).into()
+            }
         } else {
             InnerBroadcastIter::None.into()
         }
@@ -726,7 +749,7 @@ pub struct RemoteSocketData {
 }
 
 #[cfg(test)]
-mod test {
+pub(crate) mod test {
 
     use smallvec::smallvec;
     use std::{
@@ -737,12 +760,12 @@ mod test {
 
     use super::*;
 
-    struct StubSockets {
+    pub(crate) struct StubSockets {
         sockets: HashSet<Sid>,
         path: Str,
     }
     impl StubSockets {
-        fn new(sockets: &[Sid]) -> Self {
+        pub(crate) fn new(sockets: &[Sid]) -> Self {
             let sockets = HashSet::from_iter(sockets.iter().copied());
             Self {
                 sockets,
@@ -751,7 +774,7 @@ mod test {
         }
     }
 
-    struct StubAckStream;
+    pub(crate) struct StubAckStream;
     impl Stream for StubAckStream {
         type Item = (Sid, Result<Value, StubError>);
         fn poll_next(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Option<Self::Item>> {
@@ -764,7 +787,7 @@ mod test {
         }
     }
     #[derive(Debug, Serialize, Deserialize)]
-    struct StubError;
+    pub(crate) struct StubError;
     impl std::fmt::Display for StubError {
         fn fmt(&self, _: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
             Ok(())
@@ -784,12 +807,13 @@ mod test {
         }
 
         fn get_remote_sockets(&self, sids: BroadcastIter<'_>) -> Vec<RemoteSocketData> {
-            sids.map(|id| RemoteSocketData {
-                id,
-                server_id: Uid::ZERO,
-                ns: self.path.clone(),
-            })
-            .collect()
+            sids.filter(|id| self.sockets.contains(id))
+                .map(|id| RemoteSocketData {
+                    id,
+                    server_id: Uid::ZERO,
+                    ns: self.path.clone(),
+                })
+                .collect()
         }
 
         fn send_many(&self, _: BroadcastIter<'_>, _: Value) -> Result<(), Vec<SocketError>> {
@@ -825,8 +849,81 @@ mod test {
         }
     }
 
-    fn create_adapter<const S: usize>(sockets: [Sid; S]) -> CoreLocalAdapter<StubSockets> {
+    pub(crate) fn create_adapter<const S: usize>(
+        sockets: [Sid; S],
+    ) -> CoreLocalAdapter<StubSockets> {
         CoreLocalAdapter::new(StubSockets::new(&sockets))
+    }
+
+    #[test]
+    fn multiple_rooms_yield_each_socket_once() {
+        let [both, first, second] = [Sid::new(), Sid::new(), Sid::new()];
+        let adapter = create_adapter([both, first, second]);
+        adapter.add_all(both, ["room1", "room2"]);
+        adapter.add_all(first, ["room1"]);
+        adapter.add_all(second, ["room2"]);
+
+        let opts = BroadcastOptions {
+            rooms: smallvec::smallvec!["room1".into(), "room2".into()],
+            ..Default::default()
+        };
+        let mut sockets: Vec<Sid> = adapter
+            .fetch_sockets(opts)
+            .into_iter()
+            .map(|s| s.id)
+            .collect();
+        sockets.sort_by_key(|s| s.to_string());
+
+        let mut expected = vec![both, first, second];
+        expected.sort_by_key(|s| s.to_string());
+        assert_eq!(sockets, expected);
+    }
+
+    /// A duplicate must not end the iteration of the current room.
+    #[test]
+    fn multiple_rooms_with_many_overlapping_sockets() {
+        let shared: Vec<Sid> = (0..20).map(|_| Sid::new()).collect();
+        let only_second: Vec<Sid> = (0..20).map(|_| Sid::new()).collect();
+        let all: Vec<Sid> = shared.iter().chain(&only_second).copied().collect();
+        let adapter = CoreLocalAdapter::new(StubSockets::new(&all));
+        for sid in &shared {
+            adapter.add_all(*sid, ["room1", "room2"]);
+        }
+        for sid in &only_second {
+            adapter.add_all(*sid, ["room2"]);
+        }
+
+        let opts = BroadcastOptions {
+            rooms: smallvec::smallvec!["room1".into(), "room2".into()],
+            ..Default::default()
+        };
+        let ids: Vec<Sid> = adapter
+            .fetch_sockets(opts)
+            .into_iter()
+            .map(|s| s.id)
+            .collect();
+
+        assert_eq!(ids.len(), all.len());
+        let ids: HashSet<Sid> = ids.into_iter().collect();
+        assert_eq!(ids, all.into_iter().collect());
+    }
+
+    #[test]
+    fn multiple_rooms_still_apply_except() {
+        let [both, first] = [Sid::new(), Sid::new()];
+        let adapter = create_adapter([both, first]);
+        adapter.add_all(both, ["room1", "room2", "excluded"]);
+        adapter.add_all(first, ["room1", "room2"]);
+
+        let opts = BroadcastOptions {
+            rooms: smallvec::smallvec!["room1".into(), "room2".into()],
+            except: smallvec::smallvec!["excluded".into()],
+            ..Default::default()
+        };
+        let sockets = adapter.fetch_sockets(opts);
+
+        assert_eq!(sockets.len(), 1);
+        assert_eq!(sockets[0].id, first);
     }
 
     #[test]
@@ -1097,11 +1194,12 @@ mod test {
         assert_eq!(sids.len(), 1);
         assert_eq!(sids[0], sockets[2]);
 
+        // A socket which is not in the namespace is not selected.
         let opts = BroadcastOptions::new(Sid::new());
         let sids = adapter
             .apply_opts(&opts, &adapter.rooms.read().unwrap())
             .collect::<Vec<_>>();
-        assert_eq!(sids.len(), 1);
+        assert!(sids.is_empty());
     }
 
     #[test]
@@ -1117,5 +1215,88 @@ mod test {
         assert!(!opts.is_local(Uid::new()));
         let opts = BroadcastOptions::new(Sid::new());
         assert!(!opts.is_local(Uid::new()));
+    }
+
+    /// The three ways [`CoreLocalAdapter::add_sockets`] and [`CoreLocalAdapter::del_sockets`]
+    /// select the sockets whose rooms are changed, with the name of each of them:
+    /// a socket by its id, the sockets of a room and the sockets of the namespace.
+    fn room_change_targets(sid: Sid, room: &'static str) -> [(&'static str, BroadcastOptions); 3] {
+        let by_room = BroadcastOptions {
+            rooms: smallvec![room.into()],
+            ..Default::default()
+        };
+        let mut namespace = BroadcastOptions::default();
+        namespace.add_flag(BroadcastFlags::Broadcast);
+        [
+            ("single", BroadcastOptions::new(sid)),
+            ("room", by_room),
+            ("namespace", namespace),
+        ]
+    }
+
+    /// Whether a room is left empty, or a room still has the socket.
+    fn has_leftovers(adapter: &CoreLocalAdapter<StubSockets>, sid: Sid) -> bool {
+        let rooms = adapter.rooms.read().unwrap();
+        rooms
+            .values()
+            .any(|sids| sids.is_empty() || sids.contains(&sid))
+    }
+
+    #[test]
+    fn room_changes_select_a_socket_of_the_namespace() {
+        let socket = Sid::new();
+        let adapter = create_adapter([socket]);
+        adapter.add_all(socket, "origin");
+
+        for (name, opts) in room_change_targets(socket, "origin") {
+            adapter.add_sockets(opts.clone(), name);
+            assert!(adapter.socket_rooms(socket).contains(name), "{name}");
+            adapter.del_sockets(opts, name);
+            assert!(!adapter.socket_rooms(socket).contains(name), "{name}");
+        }
+    }
+
+    /// The rooms of a socket are removed once, when it leaves its namespace:
+    /// nothing would remove the rooms added to it afterwards.
+    #[test]
+    fn room_changes_ignore_a_removed_socket() {
+        let [socket, removed] = [Sid::new(), Sid::new()];
+        // The removed socket is not in the namespace anymore.
+        let adapter = create_adapter([socket]);
+        adapter.add_all(socket, "origin");
+        adapter.add_all(removed, "origin");
+        adapter.del_all(removed);
+
+        for (name, opts) in room_change_targets(removed, "origin") {
+            adapter.add_sockets(opts.clone(), name);
+            assert!(adapter.socket_rooms(removed).is_empty(), "{name}");
+            adapter.del_sockets(opts, name);
+            assert!(!has_leftovers(&adapter, removed), "{name}");
+        }
+        // No room is created for a socket which is ignored.
+        assert!(!adapter.rooms.read().unwrap().contains_key("single"));
+    }
+
+    /// A socket is removed from its namespace before its rooms, and a socket in its connect
+    /// middlewares has rooms without being in its namespace: whatever is added to such
+    /// a socket is removed with its other rooms.
+    #[test]
+    fn room_changes_before_the_removal_of_the_rooms_are_removed() {
+        let [socket, leaving] = [Sid::new(), Sid::new()];
+        let adapter = create_adapter([socket]);
+        adapter.add_all(socket, "origin");
+        adapter.add_all(leaving, "origin");
+
+        for (name, opts) in room_change_targets(leaving, "origin") {
+            adapter.add_sockets(opts, name);
+        }
+        // It is only found in its room: it is not in the namespace.
+        let mut rooms = Vec::from_iter(adapter.socket_rooms(leaving));
+        rooms.sort();
+        assert_eq!(rooms, ["origin", "room"]);
+
+        adapter.del_all(leaving);
+        assert!(adapter.socket_rooms(leaving).is_empty());
+        assert!(!has_leftovers(&adapter, leaving));
     }
 }

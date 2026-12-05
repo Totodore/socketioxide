@@ -88,9 +88,9 @@ impl<S: WsSvc> fmt::Display for WsError<S> {
 impl<S: WsSvc> std::error::Error for WsError<S> {}
 
 impl<S: WsSvc> WsTransport<S> {
-    #[tracing::instrument(skip(svc))]
+    #[tracing::instrument(skip(svc, sid), fields(%sid))]
     pub fn connect_with_upgrade(mut svc: S, config: &EngineIoClientConfig, sid: Sid) -> Self {
-        tracing::trace!("websocket connection with upgrade");
+        tracing::trace!(%sid, "websocket connection with upgrade");
         let uri = super::with_mandatory_query(&config.uri, TransportType::Websocket, Some(sid));
         let req = Request::get(uri).body(()).unwrap();
 

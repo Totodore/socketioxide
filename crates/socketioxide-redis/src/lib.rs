@@ -143,9 +143,7 @@ use std::{
     collections::HashMap,
     fmt,
     future::{self, Future},
-    pin::Pin,
     sync::{Arc, Mutex},
-    task::{Context, Poll},
     time::Duration,
 };
 
@@ -153,20 +151,23 @@ use drivers::{ChanItem, Driver, MessageStream};
 use futures_core::Stream;
 use futures_util::{StreamExt, future::Either};
 use serde::{Serialize, de::DeserializeOwned};
-use socketioxide_core::adapter::remote_packet::{
-    RequestIn, RequestOut, RequestTypeIn, RequestTypeOut, Response, ResponseType, ResponseTypeId,
+use socketioxide_core::adapter::remote::{
+    InitRes as CoreInitRes,
+    operations::RemoteOperations,
+    remote_packet::{RequestIn, RequestOut, RequestTypeOut, Response, ResponseTypeId},
+    request::RemoteRequestHandler,
+    stream::{AckStream, DropStream, ResponseHandlers, insert_response_handler, wait_responses},
 };
-use socketioxide_core::adapter::stream::{AckStream, DropStream, ResponseHandlers};
 use socketioxide_core::{
     Sid, Uid,
     adapter::errors::{AdapterError, BroadcastError},
     adapter::{
         BroadcastOptions, CoreAdapter, CoreLocalAdapter, DefinedAdapter, RemoteSocketData, Room,
-        RoomParam, SocketEmitter, Spawnable,
+        RoomParam, SocketEmitter,
     },
     packet::Packet,
 };
-use tokio::{sync::mpsc, time};
+use tokio::sync::mpsc;
 
 /// Drivers are an abstraction over the pub/sub backend used by the adapter.
 /// You can use the provided implementation or implement your own.
@@ -381,7 +382,8 @@ impl<E, R> DefinedAdapter for CustomRedisAdapter<E, R> {}
 impl<E: SocketEmitter, R: Driver> CoreAdapter<E> for CustomRedisAdapter<E, R> {
     type Error = Error<R>;
     type State = RedisAdapterCtr<R>;
-    type AckStream = Either<E::AckStream, AckStream<E, MessageStream<Vec<u8>>, Vec<u8>>>;
+    type AckStream =
+        Either<E::AckStream, AckStream<E, DropStream<MessageStream<Vec<u8>>, Vec<u8>>, Vec<u8>>>;
     type InitRes = InitRes<R>;
 
     fn new(state: &Self::State, local: CoreLocalAdapter<E>) -> Self {
@@ -416,7 +418,7 @@ impl<E: SocketEmitter, R: Driver> CoreAdapter<E> for CustomRedisAdapter<E, R> {
             on_success();
             Ok(())
         };
-        InitRes(Box::pin(fut))
+        InitRes::new(Box::pin(fut))
     }
 
     async fn close(&self) -> Result<(), Self::Error> {
@@ -438,13 +440,7 @@ impl<E: SocketEmitter, R: Driver> CoreAdapter<E> for CustomRedisAdapter<E, R> {
 
     /// Get the number of servers by getting the number of subscribers to the request channel.
     async fn server_count(&self) -> Result<u16, Self::Error> {
-        let count = self
-            .driver
-            .num_serv(&self.req_chan)
-            .await
-            .map_err(Error::from_driver)?;
-
-        Ok(count)
+        <Self as RemoteOperations<E>>::server_count(self).await
     }
 
     /// Broadcast a packet to all the servers to send them through their sockets.
@@ -453,15 +449,7 @@ impl<E: SocketEmitter, R: Driver> CoreAdapter<E> for CustomRedisAdapter<E, R> {
         packet: Packet,
         opts: BroadcastOptions,
     ) -> Result<(), BroadcastError> {
-        if !opts.is_local(self.uid) {
-            let req = RequestOut::new(self.uid, RequestTypeOut::Broadcast(&packet), &opts);
-            self.send_req(req, opts.server_id)
-                .await
-                .map_err(AdapterError::from)?;
-        }
-
-        self.local.broadcast(packet, opts)?;
-        Ok(())
+        <Self as RemoteOperations<E>>::broadcast(self, packet, opts).await
     }
 
     /// Broadcast a packet to all the servers to send them through their sockets.
@@ -503,20 +491,24 @@ impl<E: SocketEmitter, R: Driver> CoreAdapter<E> for CustomRedisAdapter<E, R> {
             let stream = Either::Left(local);
             return Ok(stream);
         }
-        let req = RequestOut::new(self.uid, RequestTypeOut::BroadcastWithAck(&packet), &opts);
+        let req = RequestOut::new(self.uid, RequestTypeOut::BroadcastWithAck(&packet), &opts)
+            .with_ack_timeout(timeout);
         let req_id = req.id;
 
         // When the request targets a specific server, only this server will answer,
         // otherwise all the other servers will.
         let remote_serv_cnt = if opts.server_id.is_none() {
-            self.server_count().await?.saturating_sub(1)
+            <Self as RemoteOperations<E>>::server_count(self)
+                .await?
+                .saturating_sub(1)
         } else {
             1
         };
 
         let (tx, rx) = mpsc::channel(self.config.ack_response_buffer + remote_serv_cnt as usize);
         self.responses.lock().unwrap().insert(req_id, tx);
-        let remote = MessageStream::new(rx);
+        // Built before sending the request, to remove the handler if the send fails or is cancelled.
+        let remote = DropStream::new(MessageStream::new(rx), self.responses.clone(), req_id);
 
         self.send_req(req, opts.server_id).await?;
         let (local, _) = self.local.broadcast_with_ack(packet, opts, timeout);
@@ -539,41 +531,11 @@ impl<E: SocketEmitter, R: Driver> CoreAdapter<E> for CustomRedisAdapter<E, R> {
     }
 
     async fn disconnect_socket(&self, opts: BroadcastOptions) -> Result<(), BroadcastError> {
-        if !opts.is_local(self.uid) {
-            let req = RequestOut::new(self.uid, RequestTypeOut::DisconnectSockets, &opts);
-            self.send_req(req, opts.server_id)
-                .await
-                .map_err(AdapterError::from)?;
-        }
-        self.local
-            .disconnect_socket(opts)
-            .map_err(BroadcastError::Socket)?;
-
-        Ok(())
+        <Self as RemoteOperations<E>>::disconnect_socket(self, opts).await
     }
 
     async fn rooms(&self, opts: BroadcastOptions) -> Result<Vec<Room>, Self::Error> {
-        if opts.is_local(self.uid) {
-            return Ok(self.local.rooms(opts).into_iter().collect());
-        }
-        let req = RequestOut::new(self.uid, RequestTypeOut::AllRooms, &opts);
-        let req_id = req.id;
-
-        // First get the remote stream because redis might send
-        // the responses before subscription is done.
-        let stream = self
-            .get_res::<()>(req_id, ResponseTypeId::AllRooms, opts.server_id)
-            .await?;
-        self.send_req(req, opts.server_id).await?;
-        let local = self.local.rooms(opts);
-        let rooms = stream
-            .filter_map(|item| future::ready(item.into_rooms()))
-            .fold(local, async |mut acc, item| {
-                acc.extend(item);
-                acc
-            })
-            .await;
-        Ok(Vec::from_iter(rooms))
+        <Self as RemoteOperations<E>>::rooms(self, opts).await
     }
 
     async fn add_sockets(
@@ -581,13 +543,7 @@ impl<E: SocketEmitter, R: Driver> CoreAdapter<E> for CustomRedisAdapter<E, R> {
         opts: BroadcastOptions,
         rooms: impl RoomParam,
     ) -> Result<(), Self::Error> {
-        let rooms: Vec<Room> = rooms.into_room_iter().collect();
-        if !opts.is_local(self.uid) {
-            let req = RequestOut::new(self.uid, RequestTypeOut::AddSockets(&rooms), &opts);
-            self.send_req(req, opts.server_id).await?;
-        }
-        self.local.add_sockets(opts, rooms);
-        Ok(())
+        <Self as RemoteOperations<E>>::add_sockets(self, opts, rooms).await
     }
 
     async fn del_sockets(
@@ -595,40 +551,14 @@ impl<E: SocketEmitter, R: Driver> CoreAdapter<E> for CustomRedisAdapter<E, R> {
         opts: BroadcastOptions,
         rooms: impl RoomParam,
     ) -> Result<(), Self::Error> {
-        let rooms: Vec<Room> = rooms.into_room_iter().collect();
-        if !opts.is_local(self.uid) {
-            let req = RequestOut::new(self.uid, RequestTypeOut::DelSockets(&rooms), &opts);
-            self.send_req(req, opts.server_id).await?;
-        }
-        self.local.del_sockets(opts, rooms);
-        Ok(())
+        <Self as RemoteOperations<E>>::del_sockets(self, opts, rooms).await
     }
 
     async fn fetch_sockets(
         &self,
         opts: BroadcastOptions,
     ) -> Result<Vec<RemoteSocketData>, Self::Error> {
-        if opts.is_local(self.uid) {
-            return Ok(self.local.fetch_sockets(opts));
-        }
-        let req = RequestOut::new(self.uid, RequestTypeOut::FetchSockets, &opts);
-        let req_id = req.id;
-        // First get the remote stream because redis might send
-        // the responses before subscription is done.
-        let remote = self
-            .get_res::<RemoteSocketData>(req_id, ResponseTypeId::FetchSockets, opts.server_id)
-            .await?;
-
-        self.send_req(req, opts.server_id).await?;
-        let local = self.local.fetch_sockets(opts);
-        let sockets = remote
-            .filter_map(|item| future::ready(item.into_fetch_sockets()))
-            .fold(local, async |mut acc, item| {
-                acc.extend(item);
-                acc
-            })
-            .await;
-        Ok(sockets)
+        <Self as RemoteOperations<E>>::fetch_sockets(self, opts).await
     }
 
     fn get_local(&self) -> &CoreLocalAdapter<E> {
@@ -655,25 +585,7 @@ impl<D: Driver> fmt::Debug for InitError<D> {
     }
 }
 /// The result of the init future.
-#[must_use = "futures do nothing unless you `.await` or poll them"]
-pub struct InitRes<D: Driver>(futures_core::future::BoxFuture<'static, Result<(), InitError<D>>>);
-
-impl<D: Driver> Future for InitRes<D> {
-    type Output = Result<(), InitError<D>>;
-
-    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        self.0.as_mut().poll(cx)
-    }
-}
-impl<D: Driver> Spawnable for InitRes<D> {
-    fn spawn(self) {
-        tokio::spawn(async move {
-            if let Err(e) = self.0.await {
-                tracing::error!("error initializing adapter: {e}");
-            }
-        });
-    }
-}
+pub type InitRes<D> = CoreInitRes<InitError<D>>;
 
 impl<E: SocketEmitter, R: Driver> CustomRedisAdapter<E, R> {
     /// Build a response channel for a request.
@@ -703,157 +615,65 @@ impl<E: SocketEmitter, R: Driver> CustomRedisAdapter<E, R> {
     ) {
         while let Some((chan, item)) = stream.next().await {
             if chan.starts_with(&self.req_chan) {
-                if let Err(e) = self.recv_req(item) {
+                if let Err(e) = self.recv_item(item) {
                     let ns = self.local.path();
                     let uid = self.uid;
-                    tracing::warn!(?uid, ?ns, "request handler error: {e}");
+                    tracing::warn!(?uid, ?ns, %e, "request handler error");
                 }
             } else if chan == response_chan {
                 let req_id = read_req_id(&item);
-                tracing::trace!(?req_id, ?chan, ?response_chan, "extracted sid");
+                tracing::trace!(?req_id, ?chan, ?response_chan, "extracted request id");
                 let handlers = self.responses.lock().unwrap();
                 if let Some(tx) = req_id.and_then(|id| handlers.get(&id)) {
                     if let Err(e) = tx.try_send(item) {
-                        tracing::warn!("error sending response to handler: {e}");
+                        tracing::warn!(%e, "error sending response to handler");
                     }
                 } else {
                     tracing::warn!(?req_id, "could not find req handler");
                 }
             } else {
-                tracing::warn!("unexpected message/channel: {chan}");
+                tracing::warn!(%chan, "unexpected message/channel");
             }
         }
     }
 
-    /// Handle a generic request received from the request channel.
-    fn recv_req(self: &Arc<Self>, item: Vec<u8>) -> Result<(), Error<R>> {
+    /// Decode a request received from the request channel and handle it.
+    fn recv_item(self: &Arc<Self>, item: Vec<u8>) -> Result<(), Error<R>> {
         let req: RequestIn = rmp_serde::from_slice(&item)?;
-        if req.node_id == self.uid {
-            return Ok(());
-        }
-
-        tracing::trace!(?req, "handling request");
-        let Some(opts) = req.opts else {
-            tracing::warn!(?req, "request is missing options");
-            return Ok(());
-        };
-
-        match req.r#type {
-            RequestTypeIn::Broadcast(p) => self.recv_broadcast(opts, p),
-            RequestTypeIn::BroadcastWithAck(p) => {
-                self.clone()
-                    .recv_broadcast_with_ack(req.node_id, req.id, p, opts)
-            }
-            RequestTypeIn::DisconnectSockets => self.recv_disconnect_sockets(opts),
-            RequestTypeIn::AllRooms => self.recv_rooms(req.node_id, req.id, opts),
-            RequestTypeIn::AddSockets(rooms) => self.recv_add_sockets(opts, rooms),
-            RequestTypeIn::DelSockets(rooms) => self.recv_del_sockets(opts, rooms),
-            RequestTypeIn::FetchSockets => self.recv_fetch_sockets(req.node_id, req.id, opts),
-            _ => (),
-        };
+        <Self as RemoteRequestHandler<E>>::recv_req(self, req);
         Ok(())
     }
 
-    fn recv_broadcast(&self, opts: BroadcastOptions, packet: Packet) {
-        if let Err(e) = self.local.broadcast(packet, opts) {
-            let ns = self.local.path();
-            tracing::warn!(?self.uid, ?ns, "remote request broadcast handler: {:?}", e);
-        }
+    /// Little wrapper to map the error type.
+    #[inline]
+    async fn subscribe(&self, pat: String) -> Result<MessageStream<ChanItem>, InitError<R>> {
+        tracing::trace!(?pat, "subscribing to channel");
+        self.driver
+            .subscribe(pat, self.config.stream_buffer)
+            .await
+            .map_err(InitError::Driver)
+    }
+}
+
+impl<E: SocketEmitter, R: Driver> RemoteOperations<E> for CustomRedisAdapter<E, R> {
+    type Error = Error<R>;
+
+    fn local(&self) -> &CoreLocalAdapter<E> {
+        &self.local
     }
 
-    fn recv_disconnect_sockets(&self, opts: BroadcastOptions) {
-        if let Err(e) = self.local.disconnect_socket(opts) {
-            let ns = self.local.path();
-            tracing::warn!(
-                ?self.uid,
-                ?ns,
-                "remote request disconnect sockets handler: {:?}",
-                e
-            );
-        }
+    fn uid(&self) -> Uid {
+        self.uid
     }
 
-    fn recv_broadcast_with_ack(
-        self: Arc<Self>,
-        origin: Uid,
-        req_id: Sid,
-        packet: Packet,
-        opts: BroadcastOptions,
-    ) {
-        let (stream, count) = self.local.broadcast_with_ack(packet, opts, None);
-        tokio::spawn(async move {
-            let on_err = |err| {
-                let ns = self.local.path();
-                tracing::warn!(
-                    ?origin,
-                    ?ns,
-                    "remote request broadcast with ack handler errors: {:?}",
-                    err
-                );
-            };
-            // First send the count of expected acks to the server that sent the request.
-            // This is used to keep track of the number of expected acks.
-            let res = Response {
-                r#type: ResponseType::<()>::BroadcastAckCount(count),
-                node_id: self.uid,
-            };
-            if let Err(err) = self.send_res(origin, req_id, res).await {
-                on_err(err);
-                return;
-            }
+    async fn server_count(&self) -> Result<u16, Self::Error> {
+        let count = self
+            .driver
+            .num_serv(&self.req_chan)
+            .await
+            .map_err(Error::from_driver)?;
 
-            // Then send the acks as they are received.
-            futures_util::pin_mut!(stream);
-            while let Some(ack) = stream.next().await {
-                let res = Response {
-                    r#type: ResponseType::BroadcastAck(ack),
-                    node_id: self.uid,
-                };
-                if let Err(err) = self.send_res(origin, req_id, res).await {
-                    on_err(err);
-                    return;
-                }
-            }
-        });
-    }
-
-    fn recv_rooms(&self, origin: Uid, req_id: Sid, opts: BroadcastOptions) {
-        let rooms = self.local.rooms(opts);
-        let res = Response {
-            r#type: ResponseType::<()>::AllRooms(rooms),
-            node_id: self.uid,
-        };
-        let fut = self.send_res(origin, req_id, res);
-        let ns = self.local.path().clone();
-        let uid = self.uid;
-        tokio::spawn(async move {
-            if let Err(err) = fut.await {
-                tracing::warn!(?uid, ?ns, "remote request rooms handler: {:?}", err);
-            }
-        });
-    }
-
-    fn recv_add_sockets(&self, opts: BroadcastOptions, rooms: Vec<Room>) {
-        self.local.add_sockets(opts, rooms);
-    }
-
-    fn recv_del_sockets(&self, opts: BroadcastOptions, rooms: Vec<Room>) {
-        self.local.del_sockets(opts, rooms);
-    }
-    fn recv_fetch_sockets(&self, origin: Uid, req_id: Sid, opts: BroadcastOptions) {
-        let sockets = self.local.fetch_sockets(opts);
-        let res = Response {
-            node_id: self.uid,
-            r#type: ResponseType::FetchSockets(sockets),
-        };
-        let fut = self.send_res(origin, req_id, res);
-        let ns = self.local.path().clone();
-        let uid = self.uid;
-        tokio::spawn(async move {
-            if let Err(err) = fut.await {
-                tracing::warn!(?uid, ?ns, "remote request fetch sockets handler: {:?}", err);
-            }
-        });
+        Ok(count)
     }
 
     async fn send_req(&self, req: RequestOut<'_>, target_uid: Option<Uid>) -> Result<(), Error<R>> {
@@ -868,14 +688,58 @@ impl<E: SocketEmitter, R: Driver> CustomRedisAdapter<E, R> {
         Ok(())
     }
 
-    fn send_res<D: Serialize + fmt::Debug>(
+    /// Await for all the responses from the remote servers.
+    async fn get_res<D: DeserializeOwned + fmt::Debug + Send + 'static>(
         &self,
-        req_node_id: Uid,
         req_id: Sid,
+        response_type: ResponseTypeId,
+        target_uid: Option<Uid>,
+    ) -> Result<impl Stream<Item = Response<D>> + Send, Error<R>> {
+        // Check for specific target node
+        let remote_serv_cnt = if target_uid.is_none() {
+            <Self as RemoteOperations<E>>::server_count(self)
+                .await?
+                .saturating_sub(1) as usize
+        } else {
+            1
+        };
+        let rx = insert_response_handler(&self.responses, req_id, remote_serv_cnt);
+        let stream = MessageStream::new(rx).filter_map(|item| {
+            let data = match rmp_serde::from_slice::<(Sid, Response<D>)>(&item) {
+                Ok((_, data)) => Some(data),
+                Err(e) => {
+                    tracing::warn!(%e, "error decoding response");
+                    None
+                }
+            };
+            future::ready(data)
+        });
+        Ok(wait_responses(
+            stream,
+            self.responses.clone(),
+            req_id,
+            response_type,
+            remote_serv_cnt,
+            self.config.request_timeout,
+        ))
+    }
+}
+
+impl<E: SocketEmitter, R: Driver> RemoteRequestHandler<E> for CustomRedisAdapter<E, R> {
+    type Error = Error<R>;
+
+    fn local(&self) -> &CoreLocalAdapter<E> {
+        &self.local
+    }
+
+    fn send_res<D: Serialize + fmt::Debug + Send + 'static>(
+        &self,
+        req_id: Sid,
+        req_origin: Uid,
         res: Response<D>,
     ) -> impl Future<Output = Result<(), Error<R>>> + Send + 'static {
-        let chan = self.get_res_chan(req_node_id);
-        tracing::trace!(?res, "sending response to {}", &chan);
+        let chan = self.get_res_chan(req_origin);
+        tracing::trace!(%chan, ?res, "sending response");
         // We send the req_id separated from the response object.
         // This allows to partially decode the response and route by the req_id
         // before fully deserializing it.
@@ -888,49 +752,6 @@ impl<E: SocketEmitter, R: Driver> CustomRedisAdapter<E, R> {
                 .map_err(Error::from_driver)?;
             Ok(())
         }
-    }
-
-    /// Await for all the responses from the remote servers.
-    async fn get_res<D: DeserializeOwned + fmt::Debug>(
-        &self,
-        req_id: Sid,
-        response_type: ResponseTypeId,
-        target_uid: Option<Uid>,
-    ) -> Result<impl Stream<Item = Response<D>>, Error<R>> {
-        // Check for specific target node
-        let remote_serv_cnt = if target_uid.is_none() {
-            self.server_count().await?.saturating_sub(1) as usize
-        } else {
-            1
-        };
-        let (tx, rx) = mpsc::channel(std::cmp::max(remote_serv_cnt, 1));
-        self.responses.lock().unwrap().insert(req_id, tx);
-        let stream = MessageStream::new(rx)
-            .filter_map(|item| {
-                let data = match rmp_serde::from_slice::<(Sid, Response<D>)>(&item) {
-                    Ok((_, data)) => Some(data),
-                    Err(e) => {
-                        tracing::warn!("error decoding response: {e}");
-                        None
-                    }
-                };
-                future::ready(data)
-            })
-            .filter(move |item| future::ready(ResponseTypeId::from(&item.r#type) == response_type))
-            .take(remote_serv_cnt)
-            .take_until(time::sleep(self.config.request_timeout));
-        let stream = DropStream::new(stream, self.responses.clone(), req_id);
-        Ok(stream)
-    }
-
-    /// Little wrapper to map the error type.
-    #[inline]
-    async fn subscribe(&self, pat: String) -> Result<MessageStream<ChanItem>, InitError<R>> {
-        tracing::trace!(?pat, "subscribing to");
-        self.driver
-            .subscribe(pat, self.config.stream_buffer)
-            .await
-            .map_err(InitError::Driver)
     }
 }
 
@@ -969,18 +790,114 @@ fn decode_redis_ack<E: DeserializeOwned + fmt::Debug>(
 
 #[cfg(test)]
 mod tests {
+    use std::{
+        pin::Pin,
+        task::{Context, Poll},
+        time::Duration,
+    };
+
+    use futures_core::{FusedStream, Stream};
+    use serde::{Deserialize, Serialize};
+    use socketioxide_core::{
+        Sid, Str, Uid, Value,
+        adapter::errors::SocketError,
+        adapter::{
+            BroadcastFlags, BroadcastIter, BroadcastOptions, CoreAdapter, CoreLocalAdapter,
+            RemoteSocketData, SocketEmitter,
+        },
+        packet::Packet,
+        parser::Parse,
+    };
+    use socketioxide_parser_common::CommonParser;
+
     use super::*;
-    use std::convert::Infallible;
 
-    #[derive(Clone)]
-    struct StubDriver;
-    impl Driver for StubDriver {
-        type Error = Infallible;
-
-        async fn publish(&self, _: String, _: Vec<u8>) -> Result<(), Self::Error> {
+    struct StubEmitter(Str);
+    struct StubAckStream;
+    impl Stream for StubAckStream {
+        type Item = (Sid, Result<Value, StubAckError>);
+        fn poll_next(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+            Poll::Ready(None)
+        }
+    }
+    impl FusedStream for StubAckStream {
+        fn is_terminated(&self) -> bool {
+            true
+        }
+    }
+    #[derive(Debug, Serialize, Deserialize)]
+    struct StubAckError;
+    impl fmt::Display for StubAckError {
+        fn fmt(&self, _: &mut fmt::Formatter<'_>) -> fmt::Result {
             Ok(())
         }
+    }
+    impl std::error::Error for StubAckError {}
 
+    impl SocketEmitter for StubEmitter {
+        type AckError = StubAckError;
+        type AckStream = StubAckStream;
+        fn get_all_sids(&self, _: impl Fn(&Sid) -> bool) -> Vec<Sid> {
+            vec![]
+        }
+        fn get_remote_sockets(&self, _: BroadcastIter<'_>) -> Vec<RemoteSocketData> {
+            vec![]
+        }
+        fn send_many(&self, _: BroadcastIter<'_>, _: Value) -> Result<(), Vec<SocketError>> {
+            Ok(())
+        }
+        fn send_many_volatile(&self, _: BroadcastIter<'_>, _: Value) {}
+        fn send_many_with_ack(
+            &self,
+            _: BroadcastIter<'_>,
+            _: Packet,
+            _: Option<Duration>,
+        ) -> (Self::AckStream, u32) {
+            (StubAckStream, 0)
+        }
+        fn disconnect_many(&self, _: Vec<Sid>) -> Result<(), Vec<SocketError>> {
+            Ok(())
+        }
+        fn path(&self) -> &Str {
+            &self.0
+        }
+        fn parser(&self) -> impl Parse {
+            CommonParser
+        }
+        fn server_id(&self) -> Uid {
+            Uid::ZERO
+        }
+        fn ack_timeout(&self) -> Duration {
+            Duration::from_secs(5)
+        }
+    }
+
+    /// What the driver does when the adapter sends a request.
+    #[derive(Debug, Clone, Copy)]
+    enum Mode {
+        Success,
+        Fail,
+        Hang,
+    }
+
+    impl Mode {
+        async fn run(self) -> Result<(), std::io::Error> {
+            match self {
+                Mode::Success => Ok(()),
+                Mode::Fail => Err(std::io::Error::other("backend is down")),
+                Mode::Hang => std::future::pending().await,
+            }
+        }
+    }
+
+    #[derive(Clone)]
+    struct StubDriver(Mode);
+    impl Driver for StubDriver {
+        type Error = std::io::Error;
+
+        async fn publish(&self, _: String, _: Vec<u8>) -> Result<(), Self::Error> {
+            self.0.run().await
+        }
         async fn subscribe(
             &self,
             _: String,
@@ -988,14 +905,61 @@ mod tests {
         ) -> Result<MessageStream<ChanItem>, Self::Error> {
             Ok(MessageStream::new_empty())
         }
-
         async fn unsubscribe(&self, _: String) -> Result<(), Self::Error> {
             Ok(())
         }
-
         async fn num_serv(&self, _: &str) -> Result<u16, Self::Error> {
-            Ok(0)
+            Ok(2)
         }
+    }
+
+    fn adapter(mode: Mode) -> CustomRedisAdapter<StubEmitter, StubDriver> {
+        let state =
+            RedisAdapterCtr::new_with_driver(StubDriver(mode), RedisAdapterConfig::default());
+        CoreAdapter::new(&state, CoreLocalAdapter::new(StubEmitter(Str::from("/"))))
+    }
+
+    // `broadcast_with_ack` registers a response handler before publishing its request.
+    // The handler must be removed when the request can't be sent, otherwise each failed
+    // publish (e.g. during a backend outage) leaks one entry for the lifetime of the namespace.
+    fn packet() -> Packet {
+        Packet::event(Str::from("/"), Value::Str(Str::from("[\"event\"]"), None))
+    }
+
+    fn opts() -> BroadcastOptions {
+        let mut opts = BroadcastOptions::default();
+        opts.add_flag(BroadcastFlags::Broadcast);
+        opts
+    }
+
+    #[tokio::test]
+    async fn failed_request_removes_the_response_handler() {
+        let adapter = adapter(Mode::Fail);
+        let res = adapter.broadcast_with_ack(packet(), opts(), None).await;
+        assert!(matches!(res, Err(Error::Driver(_))));
+        assert!(adapter.responses.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn cancelled_request_removes_the_response_handler() {
+        let adapter = adapter(Mode::Hang);
+        let fut = adapter.broadcast_with_ack(packet(), opts(), None);
+        let res = tokio::time::timeout(Duration::from_millis(10), fut).await;
+        assert!(res.is_err());
+        assert!(adapter.responses.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn response_handler_lives_as_long_as_the_stream() {
+        let adapter = adapter(Mode::Success);
+        let stream = adapter
+            .broadcast_with_ack(packet(), opts(), None)
+            .await
+            .map_err(|_| "broadcast should succeed")
+            .unwrap();
+        assert_eq!(adapter.responses.lock().unwrap().len(), 1);
+        drop(stream);
+        assert!(adapter.responses.lock().unwrap().is_empty());
     }
 
     #[test]

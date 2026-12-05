@@ -6,16 +6,13 @@ edition.workspace = true
 rust-version.workspace = true
 authors.workspace = true
 repository.workspace = true
-homepage.workspace = true
 keywords.workspace = true
 categories.workspace = true
 license.workspace = true
 readme = "README.md"
 
 [dependencies]
-engineioxide-core = { path = "../engineioxide-core", version = "0.2", features = [
-  "tracing",
-] }
+engineioxide-core = { path = "../engineioxide-core", version = "0.2" }
 bytes.workspace = true
 futures-core.workspace = true
 futures-util = { workspace = true, features = ["std", "sink"] }
@@ -50,7 +47,7 @@ tracing.workspace = true
 [dev-dependencies]
 tracing-subscriber = { workspace = true, features = ["env-filter"] }
 # Testing
-engineioxide = { path = "../engineioxide", features = ["tracing"] }
+engineioxide = { path = "../engineioxide" }
 tokio = { workspace = true, features = ["rt-multi-thread"] }
 
 
@@ -59,3 +56,6 @@ flavor-hyper = ["dep:hyper", "dep:hyper-util"]
 flavor-tungstenite = ["flavor-hyper", "dep:tokio-tungstenite", "tokio/io-std"]
 flavor-testing = ["flavor-tungstenite"]
 default = ["flavor-tungstenite", "flavor-testing"]
+
+[lints]
+workspace = true

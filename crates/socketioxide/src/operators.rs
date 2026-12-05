@@ -10,6 +10,7 @@ use std::{fmt, future::Future, sync::Arc, time::Duration};
 
 use serde::Serialize;
 use socketioxide_core::Sid;
+use tracing::field;
 
 use crate::{
     BroadcastError, EmitWithAckError, SendError,
@@ -128,8 +129,7 @@ impl<A: Adapter> ConfOperators<'_, A> {
         let permit = match self.socket.reserve() {
             Ok(permit) => permit,
             Err(e) => {
-                #[cfg(feature = "tracing")]
-                tracing::debug!("sending error during emit message: {e:?}");
+                tracing::debug!(sid = %self.socket.id, ?e, "sending error during emit message");
                 return Err(SendError::Socket(e));
             }
         };
@@ -152,8 +152,7 @@ impl<A: Adapter> ConfOperators<'_, A> {
         let permit = match self.socket.reserve() {
             Ok(permit) => permit,
             Err(e) => {
-                #[cfg(feature = "tracing")]
-                tracing::debug!("sending error during emit message: {e:?}");
+                tracing::debug!(sid = %self.socket.id, ?e, "sending error during emit message");
                 return Err(SendError::Socket(e));
             }
         };
@@ -265,13 +264,18 @@ impl<A: Adapter> BroadcastOperators<A> {
     ) -> impl Future<Output = Result<(), BroadcastError>> + Send {
         let packet = self.get_packet(event, data);
         async move {
+            let sid = self.opts.sid;
             self.ns
                 .adapter
                 .broadcast(packet?, self.opts)
                 .await
-                .inspect_err(|_e| {
-                    #[cfg(feature = "tracing")]
-                    tracing::debug!("broadcast error: {_e}");
+                .inspect_err(|e| {
+                    tracing::debug!(
+                        sid = sid.map(field::display),
+                        ns = %self.ns.path,
+                        %e,
+                        "broadcast error"
+                    );
                 })?;
             Ok(())
         }
