@@ -150,8 +150,8 @@ impl<A: Adapter> Namespace<A> {
 
             // user middleware code might have made the socket join some
             // room in the local/remote adapter. The socket never enters `self.sockets`,
-            // so nothing else will ever clean it up.
-            self.remove_socket(sid);
+            // so nothing else will ever clean it up. Once disconnected, it cannot join a room anymore.
+            socket.cancel_connect();
 
             let data = e.to_string();
             if let Err(_e) = socket.send(Packet::connect_error(self.path.clone(), data)) {
@@ -173,7 +173,7 @@ impl<A: Adapter> Namespace<A> {
             #[cfg(feature = "tracing")]
             tracing::debug!(%sid, "error sending connect packet: {_e}");
 
-            self.remove_socket(sid);
+            socket.cancel_connect();
             esocket.close(engineioxide::DisconnectReason::TransportError);
 
             return Err(ConnectFail);
@@ -497,6 +497,46 @@ mod tests {
 
         assert!(ns.clone().connect(sid, esocket, None).await.is_err());
         assert!(ns.adapter.get_local().socket_rooms(sid).is_empty());
+    }
+
+    /// The rejected socket can be kept by the middleware, and the client can connect again
+    /// with the same id: the rejected socket must not change the rooms anymore.
+    #[tokio::test]
+    async fn rejected_socket_cannot_change_rooms() {
+        let sid = Sid::new();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let ns = Namespace::<LocalAdapter>::new(
+            Str::from("/"),
+            { async || () }.with(async move |s: SocketRef| {
+                s.join("room1");
+                // The socket is rejected as long as the test waits for it.
+                match tx.send(s) {
+                    Ok(()) => Err(std::io::Error::other("rejected")),
+                    Err(_) => Ok(()),
+                }
+            }),
+            &(),
+            &SocketIoConfig::default(),
+        );
+        let esocket = EIoSocket::new_dummy(sid, Box::new(|_, _| ()));
+
+        assert!(
+            ns.clone()
+                .connect(sid, esocket.clone(), None)
+                .await
+                .is_err()
+        );
+        let rejected = rx.recv().await.unwrap();
+        rx.close();
+        rejected.join("room2");
+        assert!(ns.adapter.get_local().socket_rooms(sid).is_empty());
+
+        assert!(ns.clone().connect(sid, esocket, None).await.is_ok());
+        rejected.join("room2");
+        rejected.leave("room1");
+        rejected.leave_all();
+        let rooms = ns.adapter.get_local().socket_rooms(sid);
+        assert_eq!(rooms.into_iter().collect::<Vec<_>>(), ["room1"]);
     }
 
     /// Create a namespace counting the calls of its middleware.
