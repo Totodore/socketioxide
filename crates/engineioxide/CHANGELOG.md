@@ -1,5 +1,8 @@
-# engineioxide 0.18.0
+# engineioxide 0.18.1
+* 0.18.0 was published without the changes of [#843](https://github.com/Totodore/socketioxide/pull/843) and is yanked. Upgrade from 0.17 directly to 0.18.1.
 * feat(*breaking*): add a `DisconnectReason::ForcedClose` variant, for a connection forcefully closed by the server [#843](https://github.com/Totodore/socketioxide/pull/843).
+
+# engineioxide 0.18.0 (yanked)
 * chore(*breaking*): remove the `tracing` feature. `tracing` is now a regular dependency and logs are always emitted.
 Remove `"tracing"` from the features of `engineioxide` in your `Cargo.toml` [#842](https://github.com/Totodore/socketioxide/pull/842).
 * fix: a failed websocket upgrade closed the session of the client. Its polling transport is now kept [#808](https://github.com/Totodore/socketioxide/pull/808).

@@ -812,7 +812,7 @@ dependencies = [
 
 [[package]]
 name = "engineioxide"
-version = "0.18.0"
+version = "0.18.1"
 dependencies = [
  "axum",
  "bytes",
@@ -2588,7 +2588,7 @@ dependencies = [
 
 [[package]]
 name = "socketioxide"
-version = "0.19.0"
+version = "0.19.1"
 dependencies = [
  "axum",
  "bytes",
