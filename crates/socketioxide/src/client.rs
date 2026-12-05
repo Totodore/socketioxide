@@ -10,9 +10,9 @@ use engineioxide::socket::{DisconnectReason as EIoDisconnectReason, Socket as EI
 use futures_util::{FutureExt, TryFutureExt};
 
 use matchit::{Match, Router};
+use socketioxide_core::Value;
 use socketioxide_core::packet::{Packet, PacketData};
 use socketioxide_core::parser::{Parse, ParserState};
-use socketioxide_core::{Sid, Value};
 use tokio::sync::oneshot;
 
 use crate::{
@@ -66,7 +66,7 @@ impl<A: Adapter> Client<A> {
         tracing::debug!(sid = %esocket.id, ns = ns_path, ?auth, "socket connecting to namespace");
         let protocol: ProtocolVersion = esocket.protocol.into();
         let connect = async move |ns: Arc<Namespace<A>>, esocket: Arc<EIoSocket<SocketData<A>>>| {
-            if ns.connect(esocket.id, esocket.clone(), auth).await.is_ok() {
+            if ns.connect(esocket.clone(), auth).await.is_ok() {
                 // cancel the connect timeout task for v5
                 if let Some(tx) = esocket.data.connect_recv_tx.lock().unwrap().take() {
                     tx.send(()).ok();
@@ -118,13 +118,31 @@ impl<A: Adapter> Client<A> {
         }
     }
 
-    /// Propagate a packet to its target namespace
-    fn sock_propagate_packet(&self, packet: Packet, sid: Sid) -> Result<(), Error> {
-        if let Some(ns) = self.get_ns(&packet.ns) {
-            ns.recv(sid, packet.inner)
-        } else {
-            tracing::debug!(%sid, ns = %packet.ns, "invalid namespace requested");
-            Ok(())
+    /// Propagate a packet to the socket of the connection in its target namespace.
+    ///
+    /// The socket is found in the connection, without a lookup in the namespace.
+    fn sock_propagate_packet(
+        &self,
+        packet: Packet,
+        esocket: &EIoSocket<SocketData<A>>,
+    ) -> Result<(), Error> {
+        let Packet { ns, inner } = packet;
+        match inner {
+            PacketData::Connect(_) => unreachable!("connect packets should be handled before"),
+            // A client never sends a connect error.
+            PacketData::ConnectError(_) if self.get_ns(&ns).is_some() => {
+                Err(Error::InvalidPacketType)
+            }
+            PacketData::ConnectError(_) => Ok(()),
+            inner => match esocket.data.get_socket(&ns) {
+                Some(socket) => socket.recv(inner),
+                // Only on a miss: is it a namespace that the connection left, or an unknown one?
+                None if self.get_ns(&ns).is_some() => Err(Error::SocketGone(esocket.id)),
+                None => {
+                    tracing::debug!(sid = %esocket.id, %ns, "invalid namespace requested");
+                    Ok(())
+                }
+            },
         }
     }
 
@@ -191,14 +209,6 @@ impl<A: Adapter> Client<A> {
         self.nsps.read().unwrap().get(path).cloned()
     }
 
-    /// Get the sockets of the given engine.io connection: one for each namespace it joined.
-    pub(crate) fn get_sockets(&self, sid: Sid) -> Vec<Arc<Socket<A>>> {
-        let nsps = self.nsps.read().unwrap();
-        nsps.values()
-            .filter_map(|ns| ns.get_socket(sid).ok())
-            .collect()
-    }
-
     /// Closes all engine.io connections and all clients
     #[tracing::instrument(skip(self))]
     pub(crate) async fn close(&self) {
@@ -224,13 +234,79 @@ pub struct SocketData<A: Adapter> {
 
     /// Used to store the [`SocketIo`] instance so it can be accessed by any sockets
     pub io: OnceLock<SocketIo<A>>,
+
+    /// The namespaces of the connection. With the protocol v5, each socket has an id of its own,
+    /// so the packets of the connection are routed to their socket from here, by namespace.
+    nsps: Mutex<ConnNamespaces<A>>,
 }
+
+/// The namespaces of an engine.io connection.
+struct ConnNamespaces<A: Adapter> {
+    /// The sockets of the connection, oldest first: one for each namespace it joined. A socket
+    /// stays here until it is removed from its namespace, at the end of its disconnect handler.
+    ///
+    /// A socket of a deleted namespace can still be here when the client joins the namespace
+    /// created again with the same path: two sockets then have the same path.
+    sockets: Vec<Arc<Socket<A>>>,
+    /// The namespaces that the connection is joining: their middlewares are running.
+    connecting: Vec<Arc<Namespace<A>>>,
+}
+
+impl<A: Adapter> SocketData<A> {
+    /// Get the socket of the connection in the namespace with the given path.
+    pub(crate) fn get_socket(&self, path: &str) -> Option<Arc<Socket<A>>> {
+        let nsps = self.nsps.lock().unwrap();
+        // The newest one: an older socket with this path belongs to a deleted namespace.
+        nsps.sockets.iter().rev().find(|s| s.ns() == path).cloned()
+    }
+
+    /// Get the sockets of the connection: one for each namespace it joined.
+    pub(crate) fn get_sockets(&self) -> Vec<Arc<Socket<A>>> {
+        self.nsps.lock().unwrap().sockets.clone()
+    }
+
+    /// Marks the connection as joining the given namespace.
+    ///
+    /// Returns `false` if it already joined or is joining it.
+    pub(crate) fn start_connecting(&self, ns: &Arc<Namespace<A>>) -> bool {
+        let mut nsps = self.nsps.lock().unwrap();
+        let joined = nsps.sockets.iter().any(|s| Arc::ptr_eq(&s.ns, ns));
+        if joined || nsps.connecting.iter().any(|n| Arc::ptr_eq(n, ns)) {
+            return false;
+        }
+        nsps.connecting.push(ns.clone());
+        true
+    }
+
+    /// Ends a [`start_connecting`](Self::start_connecting), whether the socket was added or not.
+    pub(crate) fn stop_connecting(&self, ns: &Arc<Namespace<A>>) {
+        let mut nsps = self.nsps.lock().unwrap();
+        nsps.connecting.retain(|n| !Arc::ptr_eq(n, ns));
+    }
+
+    pub(crate) fn add_socket(&self, socket: Arc<Socket<A>>) {
+        self.nsps.lock().unwrap().sockets.push(socket);
+    }
+
+    /// Removes this socket, and not another one of the namespace with the same id.
+    ///
+    /// A socket holds its connection: it must be removed for both to be dropped.
+    pub(crate) fn remove_socket(&self, socket: &Socket<A>) {
+        let mut nsps = self.nsps.lock().unwrap();
+        nsps.sockets.retain(|s| !std::ptr::eq(s.as_ref(), socket));
+    }
+}
+
 impl<A: Adapter> Default for SocketData<A> {
     fn default() -> Self {
         Self {
             parser_state: ParserState::default(),
             connect_recv_tx: Mutex::new(None),
             io: OnceLock::new(),
+            nsps: Mutex::new(ConnNamespaces {
+                sockets: Vec::new(),
+                connecting: Vec::new(),
+            }),
         }
     }
 }
@@ -268,8 +344,9 @@ impl<A: Adapter> EngineIoHandler for Client<A> {
     #[tracing::instrument(skip(self, socket), fields(sid = %socket.id))]
     fn on_disconnect(&self, socket: Arc<EIoSocket<SocketData<A>>>, reason: EIoDisconnectReason) {
         tracing::debug!(sid = %socket.id, ?reason, "eio socket disconnected");
-        let count = self
-            .get_sockets(socket.id)
+        let count = socket
+            .data
+            .get_sockets()
             .into_iter()
             .map(|s| s.disconnect_with(reason.clone().into()))
             .count();
@@ -299,7 +376,7 @@ impl<A: Adapter> EngineIoHandler for Client<A> {
                 self.sock_connect(auth, &packet.ns, &socket);
                 Ok(())
             }
-            _ => self.sock_propagate_packet(packet, socket.id),
+            _ => self.sock_propagate_packet(packet, &socket),
         };
         if let Err(ref err) = res {
             tracing::debug!(sid = %socket.id, %err, "error while processing packet");
@@ -333,7 +410,7 @@ impl<A: Adapter> EngineIoHandler for Client<A> {
                 self.sock_connect(auth, &packet.ns, &socket);
                 Ok(())
             }
-            _ => self.sock_propagate_packet(packet, socket.id),
+            _ => self.sock_propagate_packet(packet, &socket),
         };
         if let Err(ref err) = res {
             tracing::debug!(sid = %socket.id, %err, "error while propagating packet");
@@ -365,7 +442,7 @@ impl<A: Adapter> Client<A> {
         tokio::sync::mpsc::Receiver<engineioxide::Packet>,
     ) {
         let buffer_size = self.config.engine_config.max_buffer_size;
-        let sid = Sid::new();
+        let sid = socketioxide_core::Sid::new();
         let (esock, rx) =
             EIoSocket::<SocketData<A>>::new_dummy_piped(sid, Box::new(|_, _| {}), buffer_size);
         esock.data.io.set(SocketIo::from(self.clone())).ok();
@@ -410,6 +487,7 @@ impl<A: Adapter> Client<A> {
 #[cfg(test)]
 mod test {
     use super::*;
+    use socketioxide_core::Sid;
     use tokio::sync::mpsc;
 
     use crate::adapter::LocalAdapter;
