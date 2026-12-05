@@ -1,3 +1,12 @@
+# engineioxide 0.18.0
+* feat(*breaking*): add a `DisconnectReason::ForcedClose` variant, for a connection forcefully closed by the server [#843](https://github.com/Totodore/socketioxide/pull/843).
+* chore(*breaking*): remove the `tracing` feature. `tracing` is now a regular dependency and logs are always emitted.
+Remove `"tracing"` from the features of `engineioxide` in your `Cargo.toml` [#842](https://github.com/Totodore/socketioxide/pull/842).
+* fix: a failed websocket upgrade closed the session of the client. Its polling transport is now kept [#808](https://github.com/Totodore/socketioxide/pull/808).
+* fix: a websocket client that stopped reading its connection could block the end of its session.
+The server now gives it 1 second to read its last packets and the close frame [#805](https://github.com/Totodore/socketioxide/pull/805).
+* deps: bump `engineioxide-core` to 0.3
+
 # engineioxide 0.17.9
 * fix(security): bump `engineioxide-core` to 0.2.3, fixing a remote panic when parsing multibyte or truncated packets [#794](https://github.com/Totodore/socketioxide/pull/794).
 * fix: the websocket writer panicked if a polling request still held the socket lock at the end of an upgrade [#809](https://github.com/Totodore/socketioxide/pull/809).

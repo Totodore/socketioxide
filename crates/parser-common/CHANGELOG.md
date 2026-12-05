@@ -1,3 +1,6 @@
+# socketioxide-parser-common 0.18.0
+* deps(*breaking*): bump `socketioxide-core` to 0.21
+
 # socketioxide-parser-common 0.17.3
 * fix: a string packet received during a binary packet was processed normally and the next binary frames completed
 the stale packet. It is now rejected, which closes the connection [#811](https://github.com/Totodore/socketioxide/pull/811).

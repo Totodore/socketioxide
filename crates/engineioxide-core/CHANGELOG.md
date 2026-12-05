@@ -1,3 +1,6 @@
+# engineioxide-core 0.3.0
+* chore(*breaking*): remove the `tracing` feature. `tracing` is now a regular dependency and logs are always emitted [#842](https://github.com/Totodore/socketioxide/pull/842).
+
 # engineioxide-core 0.2.3
 * fix(security): `Packet::parse` panicked on a 6 bytes packet starting with a multibyte char, and on the
 v3 packet `b`. Any client could panic its connection task after the handshake [#794](https://github.com/Totodore/socketioxide/pull/794).

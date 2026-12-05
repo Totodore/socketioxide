@@ -1,3 +1,23 @@
+# socketioxide 0.19.0
+* feat: add `Socket::close_connection` to disconnect the client from all its namespaces and close its connection,
+like `socket.disconnect(true)` in the official implementation [#843](https://github.com/Totodore/socketioxide/pull/843).
+* feat(*breaking*): add a `DisconnectReason::ForcedServerClose` variant, for a connection forcefully closed by the server [#843](https://github.com/Totodore/socketioxide/pull/843).
+* feat: add `Socket::is_closed` and `Socket::closed` to check or wait for the closure of the underlying connection,
+for example to stop a slow connect middleware when the client leaves [#836](https://github.com/Totodore/socketioxide/pull/836).
+* feat: the connect handler now runs up to its first `.await` before the end of the connection. Message and disconnect
+handlers registered before it are ready for the first events of the client [#841](https://github.com/Totodore/socketioxide/pull/841).
+* chore(*breaking*): remove the `tracing` feature. `tracing` is now a regular dependency and logs are always emitted.
+Remove `"tracing"` from the features of `socketioxide` in your `Cargo.toml` [#842](https://github.com/Totodore/socketioxide/pull/842).
+* fix(*breaking*): a disconnect handler registered after the disconnection of its socket was never called.
+It is now called immediately. `Socket::on_disconnect` takes `self: &Arc<Self>`, and `SocketRef::on_disconnect` is added.
+A disconnect handler registered in a connect middleware is not called if the connection is rejected
+or if the client leaves before the end of it, and `Socket::disconnect` does nothing in a connect middleware [#838](https://github.com/Totodore/socketioxide/pull/838).
+* fix: `SocketIo::close` did not call the disconnect handlers of the sockets [#843](https://github.com/Totodore/socketioxide/pull/843).
+* fix: `join`, `leave` and `leave_all` on a disconnected socket left rooms behind in the adapter. They now do nothing [#840](https://github.com/Totodore/socketioxide/pull/840).
+* fix: bump `engineioxide` to 0.18: a failed websocket upgrade no longer closes the session [#808](https://github.com/Totodore/socketioxide/pull/808), and a client
+that stops reading can no longer block the end of its session [#805](https://github.com/Totodore/socketioxide/pull/805).
+* deps: bump `engineioxide` to 0.18, `socketioxide-core` to 0.21, `socketioxide-parser-common` and `socketioxide-parser-msgpack` to 0.18
+
 # socketioxide 0.18.9
 * fix(security): bump `socketioxide-parser-msgpack` to 0.17.4, fixing an unauthenticated remote panic in the opt-in
 MsgPack parser [#796](https://github.com/Totodore/socketioxide/pull/796) [#797](https://github.com/Totodore/socketioxide/pull/797). See [Github Advisory](https://github.com/Totodore/socketioxide/security/advisories/GHSA-7xpx-rcqc-8qjh).

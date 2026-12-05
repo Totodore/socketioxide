@@ -1,3 +1,8 @@
+# socketioxide-mongodb 0.2.0
+* refactor: the operations forwarded to the other nodes come from the `RemoteOperations` trait of `socketioxide-core`.
+`InitRes` is now an alias of `socketioxide_core::adapter::remote::InitRes` [#824](https://github.com/Totodore/socketioxide/pull/824).
+* deps(*breaking*): bump `socketioxide-core` to 0.21, which `socketioxide` 0.19 requires
+
 # socketioxide-mongodb 0.1.5
 * fix: `close` was a no-op: a deleted namespace kept its change stream and its heartbeats running [#803](https://github.com/Totodore/socketioxide/pull/803).
 * fix: leak of a response handler when `broadcast_with_ack` failed or was cancelled [#802](https://github.com/Totodore/socketioxide/pull/802).

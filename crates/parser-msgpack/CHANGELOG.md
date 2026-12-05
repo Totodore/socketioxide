@@ -1,3 +1,6 @@
+# socketioxide-parser-msgpack 0.18.0
+* deps(*breaking*): bump `socketioxide-core` to 0.21
+
 # socketioxide-parser-msgpack 0.17.4
 * fix(security): a packet declaring more bytes than it contains, or ending with an `id` key without value, panicked
 the connection task, without any authentication [#796](https://github.com/Totodore/socketioxide/pull/796) [#797](https://github.com/Totodore/socketioxide/pull/797). See [Github Advisory](https://github.com/Totodore/socketioxide/security/advisories/GHSA-7xpx-rcqc-8qjh).

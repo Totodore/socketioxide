@@ -1,3 +1,8 @@
+# socketioxide-postgres 0.3.0
+* refactor: the operations forwarded to the other nodes come from the `RemoteOperations` trait of `socketioxide-core`.
+`InitRes` is now an alias of `socketioxide_core::adapter::remote::InitRes` [#824](https://github.com/Totodore/socketioxide/pull/824).
+* deps(*breaking*): bump `socketioxide-core` to 0.21, which `socketioxide` 0.19 requires
+
 # socketioxide-postgres 0.2.0
 * fix(*breaking*): `Driver::close` now takes the channels to stop listening to. With the tokio-postgres driver,
 deleting a namespace stopped the notifications of every namespace of the node (`UNLISTEN *`) [#806](https://github.com/Totodore/socketioxide/pull/806).
