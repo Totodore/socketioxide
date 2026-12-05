@@ -23,7 +23,7 @@ use tokio::sync::{
 use crate::extensions::Extensions;
 
 use crate::{
-    AckError, SendError, SocketError, SocketIo,
+    AckError, ProtocolVersion, SendError, SocketError, SocketIo,
     ack::{AckInnerStream, AckResult, AckStream},
     adapter::{Adapter, LocalAdapter},
     client::SocketData,
@@ -38,9 +38,11 @@ use crate::{
 };
 use socketioxide_core::{
     Value,
-    adapter::errors::{AdapterError, BroadcastError},
-    adapter::{BroadcastOptions, RemoteSocketData, Room, RoomParam},
-    packet::{Packet, PacketData},
+    adapter::{
+        BroadcastOptions, RemoteSocketData, Room, RoomParam,
+        errors::{AdapterError, BroadcastError},
+    },
+    packet::{ConnectPacket, Packet, PacketData},
     parser::Parse,
 };
 
@@ -526,14 +528,14 @@ impl<A: Adapter> Socket<A> {
                 Lifecycle::Disconnected(reason) => reason.take(),
             }
         };
-        let Some(reason) = reason else { return };
 
-        // The socket was closed before the registration of its handler.
-        // It is already removed from its namespace, where a new socket may have the same id:
-        // there is nothing to clean up after the handler.
-        #[cfg(feature = "tracing")]
-        tracing::trace!(?reason, sid = %self.id, "spawning late disconnect handler");
-        handler.call_with_defer(self.clone(), reason, |_| ());
+        if let Some(reason) = reason {
+            // The socket was closed before the registration of its handler.
+            // It is already removed from its namespace so there is nothing to clean up after the handler.
+            #[cfg(feature = "tracing")]
+            tracing::trace!(?reason, sid = %self.id, "spawning late disconnect handler");
+            handler.call_with_defer(self.clone(), reason, |_| ());
+        }
     }
 
     #[doc = include_str!("../docs/operators/emit.md")]
@@ -769,11 +771,10 @@ impl<A: Adapter> Socket<A> {
     ///
     /// It does nothing if the socket is not [`connected`](Self::connected) to the namespace.
     pub fn disconnect(self: Arc<Self>) -> Result<(), SocketError> {
-        // A socket already disconnected must not send a packet for its namespace:
-        // the client may have joined it again with a new socket.
         if !self.connected() {
             return Ok(());
         }
+
         let res = self.send(Packet::disconnect(self.ns.path.clone()));
         if let Err(SocketError::InternalChannelFull) = res {
             return Err(SocketError::InternalChannelFull);
@@ -837,18 +838,24 @@ impl<A: Adapter> Socket<A> {
         self.esocket.closed().await;
     }
 
-    /// Connect the socket to its namespace by sending it the connect packet.
+    /// Connect the socket to its namespace by sending it a connect packet.
     ///
-    /// The packet is sent with the state locked: the socket is connected if and only if
-    /// its connect packet is sent, whatever [`Socket::close`] does in the meantime.
-    ///
-    /// It fails with [`SocketError::Closed`] if the socket is not pending anymore.
-    pub(crate) fn connect(&self, packet: Packet) -> Result<(), SocketError> {
+    /// It fails with [`SocketError::Closed`] if the socket is not
+    /// in the [`Lifecycle::Created`] state anymore.
+    pub(crate) fn connect(&self) -> Result<(), SocketError> {
+        // lock the state for the entire fn to ensure consistency.
         let mut state = self.state.write().unwrap();
         if !matches!(state.lifecycle, Lifecycle::Created) {
             return Err(SocketError::Closed);
         }
-        self.send(packet)?;
+
+        let payload = ConnectPacket { sid: self.id };
+        let payload = match self.protocol() {
+            ProtocolVersion::V5 => Some(self.parser.encode_default(&payload).unwrap()),
+            ProtocolVersion::V4 => None,
+        };
+        self.send(Packet::connect(self.ns.path.clone(), payload))?;
+
         state.lifecycle = Lifecycle::Connected;
         Ok(())
     }
@@ -927,28 +934,32 @@ impl<A: Adapter> Socket<A> {
     /// Only the first call has an effect. The disconnect handler is called if the socket was
     /// connected, otherwise the pending connection is cancelled.
     pub(crate) fn close(self: Arc<Self>, reason: DisconnectReason) {
-        let (connected, handler) = {
+        let handler = {
             let mut state = self.state.write().unwrap();
-            let connected = match state.lifecycle {
-                Lifecycle::Created => false,
-                Lifecycle::Connected => true,
-                Lifecycle::Disconnected(_) => return,
-            };
-            let handler = state.disconnect_handler.take();
-            // Without a handler yet, the reason is kept for the one `on_disconnect` will be given.
-            let pending_reason = (connected && handler.is_none()).then_some(reason);
-            state.lifecycle = Lifecycle::Disconnected(pending_reason);
-            (connected, handler)
+            match state.lifecycle {
+                Lifecycle::Disconnected(_) => return, // noop if already disconnected
+                Lifecycle::Created => {
+                    state.disconnect_handler = None; // Never connected: there is nobody to notify.
+                    state.lifecycle = Lifecycle::Disconnected(None);
+                    None
+                }
+                Lifecycle::Connected => {
+                    let handler = state.disconnect_handler.take();
+
+                    // Without a handler yet, the reason is kept for a potential later `on_disconnect` call.
+                    // If the `on_disconnect` call falls on a `Lifecycle::Disconnected` state with a pending
+                    // reason it will call its handler immediately.
+                    let pending_reason = handler.is_none().then_some(reason);
+                    state.lifecycle = Lifecycle::Disconnected(pending_reason);
+
+                    handler
+                }
+            }
         };
 
         match handler {
-            Some(handler) if connected => {
-                #[cfg(feature = "tracing")]
-                tracing::trace!(?reason, ?self.id, "spawning disconnect handler");
-
-                handler.call_with_defer(self.clone(), reason, |s| s.ns.remove_socket(s.id));
-            }
-            _ => self.ns.remove_socket(self.id),
+            Some(handler) => handler.call_with_defer(self, reason, |s| s.ns.remove_socket(s.id)),
+            None => self.ns.remove_socket(self.id),
         }
     }
 
@@ -1175,10 +1186,10 @@ mod test {
         let socket = pending_socket();
         assert!(!socket.connected());
 
-        socket.connect(Packet::connect("/", None)).unwrap();
+        socket.connect().unwrap();
         assert!(socket.connected());
 
-        let res = socket.connect(Packet::connect("/", None));
+        let res = socket.connect();
         assert!(matches!(res, Err(SocketError::Closed)));
     }
 
@@ -1226,7 +1237,7 @@ mod test {
         assert_eq!(disconnect_reason(&mut late_rx).await, None);
 
         // The pending connection is cancelled.
-        let res = socket.connect(Packet::connect("/", None));
+        let res = socket.connect();
         assert!(matches!(res, Err(SocketError::Closed)));
         assert!(!socket.connected());
     }
@@ -1240,7 +1251,7 @@ mod test {
         assert_eq!(disconnect_reason(&mut rx).await, None);
 
         // The socket can still be connected.
-        socket.connect(Packet::connect("/", None)).unwrap();
+        socket.connect().unwrap();
         socket.clone().disconnect().unwrap();
         let reason = disconnect_reason(&mut rx).await;
         assert_eq!(reason, Some(DisconnectReason::ServerNSDisconnect));

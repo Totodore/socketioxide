@@ -5,7 +5,7 @@ use std::{
 };
 
 use crate::{
-    ProtocolVersion, SocketError, SocketIoConfig,
+    SocketError, SocketIoConfig,
     ack::AckInnerStream,
     adapter::Adapter,
     client::SocketData,
@@ -17,7 +17,7 @@ use crate::{
 use socketioxide_core::{
     Sid, Str, Uid, Value,
     adapter::{BroadcastIter, CoreLocalAdapter, RemoteSocketData, SocketEmitter},
-    packet::{ConnectPacket, Packet, PacketData},
+    packet::{Packet, PacketData},
     parser::Parse,
 };
 
@@ -146,7 +146,7 @@ impl<A: Adapter> Namespace<A> {
 
         if let Err(e) = self.handler.call_middleware(socket.clone(), &auth).await {
             #[cfg(feature = "tracing")]
-            tracing::trace!(ns = self.path.as_str(), ?socket.id, "emitting connect_error packet");
+            tracing::trace!(ns = self.path.as_str(), %sid, "emitting connect_error packet");
 
             // user middleware code might have made the socket join some
             // room in the local/remote adapter. The socket never enters `self.sockets`,
@@ -158,33 +158,24 @@ impl<A: Adapter> Namespace<A> {
                 #[cfg(feature = "tracing")]
                 tracing::debug!(%sid, "error sending connect_error packet: {_e}, closing conn");
 
-                esocket.close(engineioxide::DisconnectReason::PacketParsingError);
+                esocket.close(engineioxide::DisconnectReason::TransportError);
             }
             return Err(ConnectFail);
         }
 
         self.sockets.write().unwrap().insert(sid, socket.clone());
         #[cfg(feature = "tracing")]
-        tracing::trace!(?socket.id, ?self.path, "socket added to namespace");
+        tracing::trace!(%sid, ?self.path, "socket added to namespace");
 
-        let protocol = esocket.protocol.into();
-        let payload = ConnectPacket { sid: socket.id };
-        let payload = match protocol {
-            ProtocolVersion::V5 => Some(self.parser.encode_default(&payload).unwrap()),
-            ProtocolVersion::V4 => None,
-        };
         // The socket is in the namespace: it can be closed at any time from now on.
         // It is connected, and its handlers are called, only if its connect packet is sent.
-        if let Err(e) = socket.connect(Packet::connect(self.path.clone(), payload)) {
+        if let Err(_e) = socket.connect() {
             #[cfg(feature = "tracing")]
-            tracing::debug!(%sid, "error sending connect packet: {e}");
+            tracing::debug!(%sid, "error sending connect packet: {_e}");
 
             self.remove_socket(sid);
-            // With a closed socket there is nothing left to close: either the connection is
-            // already closed or only the socket was, and the connection may still be in use.
-            if !matches!(e, SocketError::Closed) {
-                esocket.close(engineioxide::DisconnectReason::TransportError);
-            }
+            esocket.close(engineioxide::DisconnectReason::TransportError);
+
             return Err(ConnectFail);
         }
 
