@@ -1016,6 +1016,9 @@ impl<A: Adapter> Socket<A> {
             handler.call(self.clone(), data, ack);
         } else if let Some(fallback) = self.fallback_message_handler.read().unwrap().as_ref() {
             fallback.call(self.clone(), data, ack);
+        } else {
+            #[cfg(feature = "tracing")]
+            tracing::debug!(sid = %self.id, ns = self.ns(), ?event, "no handler for event, dropping it");
         }
         Ok(())
     }

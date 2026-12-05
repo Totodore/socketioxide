@@ -4,7 +4,11 @@ mod utils;
 use bytes::Bytes;
 use engineioxide::Packet::*;
 use serde::Serialize;
-use socketioxide::{SendError, SocketError, SocketIo, extract::SocketRef, handler::ConnectHandler};
+use socketioxide::{
+    SendError, SocketError, SocketIo,
+    extract::{AckSender, SocketRef},
+    handler::ConnectHandler,
+};
 use socketioxide_core::{Value, packet::Packet, parser::Parse};
 use socketioxide_parser_common::CommonParser;
 use tokio::sync::mpsc;
@@ -336,4 +340,46 @@ async fn closed_follows_the_connection() {
         .await
         .expect("timeout: `closed` did not resolve");
     assert!(s.is_closed());
+}
+
+/// A client may emit as soon as it reads the connect packet: a handler registered by the
+/// connect handler before its first await point must get this event.
+/// See <https://github.com/Totodore/socketioxide/issues/828>.
+#[tokio::test]
+async fn event_sent_on_connect_packet_reaches_handler() {
+    use fixture::send_req;
+    use http::Method;
+
+    let (svc, io) = SocketIo::new_svc();
+    io.ns("/", async |s: SocketRef| {
+        s.on("ping", async |ack: AckSender| {
+            ack.send("pong").ok();
+        });
+    });
+
+    // The client is a task of its own: on this current thread runtime, the connect packet
+    // wakes it up before any task spawned once the packet is queued.
+    let client = tokio::spawn(async move {
+        let open = send_req(&svc, "transport=polling".into(), Method::GET, None).await;
+        let open: serde_json::Value = serde_json::from_str(&open).unwrap();
+        let params = format!("transport=polling&sid={}", open["sid"].as_str().unwrap());
+
+        send_req(&svc, params.clone(), Method::POST, Some("40".into())).await;
+        let connect = send_req(&svc, params.clone(), Method::GET, None).await;
+        assert!(connect.starts_with("0{"), "connect packet: {connect}");
+
+        let ping = r#"421["ping"]"#.to_string();
+        send_req(&svc, params.clone(), Method::POST, Some(ping)).await;
+        // Poll until the ack: the server may send other packets first, like a heartbeat.
+        loop {
+            let packets = send_req(&svc, params.clone(), Method::GET, None).await;
+            if packets.contains(r#"31["pong"]"#) {
+                break;
+            }
+        }
+    });
+
+    let ack = tokio::time::timeout(std::time::Duration::from_millis(200), client).await;
+    ack.expect("the event sent on the connect packet was dropped")
+        .unwrap();
 }
