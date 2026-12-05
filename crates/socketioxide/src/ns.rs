@@ -124,7 +124,8 @@ impl<A: Adapter> Namespace<A> {
     ///
     /// Middlewares are first called to check if the connection is allowed.
     /// * If the handler returns an error, a connect_error packet is sent to the client.
-    /// * If the handler returns Ok, a connect packet is sent to the client and the handler `is` called.
+    /// * If the handler returns Ok, a connect packet is sent to the client and the handler is called.
+    ///   It runs up to its first await point before this function returns, the rest of it is spawned.
     ///
     /// A connect packet for a socket already connected or connecting to this namespace is ignored.
     /// Otherwise it would run the handlers twice and replace (or remove, if the middlewares reject
@@ -179,6 +180,9 @@ impl<A: Adapter> Namespace<A> {
             return Err(ConnectFail);
         }
 
+        // The client may emit as soon as it reads the connect packet. The handler is not only
+        // spawned: it runs here up to its first await point, to register the handlers of the
+        // socket before a task gets a chance to read these events.
         self.handler.call(socket, auth);
 
         Ok(())

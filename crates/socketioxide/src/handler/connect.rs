@@ -6,6 +6,31 @@
 //!
 //! Handlers _must_ be async.
 //!
+//! # Registering the event and disconnect handlers of the socket
+//! The connect handler is immediately polled until the first `.await` it encounters. It is then
+//! offloaded through `tokio::spawn`. This allows you to register your [message](Socket::on) and
+//! [disconnect](Socket::on_disconnect) handlers synchronously before any event being received.
+//!
+//! A client may emit as soon as it is connected: a handler registered later, after an `.await`,
+//! can miss its first events.
+//!
+//! ```rust
+//! # use socketioxide::SocketIo;
+//! # use socketioxide::extract::*;
+//! # async fn load_profile() {}
+//! let (svc, io) = SocketIo::new_svc();
+//! io.ns("/", async |s: SocketRef| {
+//!     // Registered before the first `.await`: ready for the first events of the client.
+//!     s.on("message", async |Data(msg): Data<String>| println!("{msg}"));
+//!     s.on_disconnect(async || println!("bye"));
+//!
+//!     load_profile().await;
+//!
+//!     // Registered after an `.await`: the client may already have emitted `late`.
+//!     s.on("late", async || ());
+//! });
+//! ```
+//!
 //! # Middlewares
 //! [`ConnectHandlers`](ConnectHandler) can have middlewares, they are called before the connection
 //! of the socket to the namespace and therefore before the handler.
@@ -99,8 +124,10 @@
 //! ```
 
 use std::future::Future;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Waker};
 
 use crate::{adapter::Adapter, socket::Socket};
 use socketioxide_core::Value;
@@ -422,10 +449,26 @@ macro_rules! impl_handler_async {
                 )*
 
                 let fut = (self.clone())($($ty,)*);
-                tokio::spawn(fut);
+                poll_then_spawn(fut);
             }
         }
     };
+}
+
+/// Runs the future on the spot up to its first pending `.await`, then spawns what is left of it.
+///
+/// Whatever a connect handler does before its first `.await`, like registering the message
+/// handlers of its socket, is then done when [`ConnectHandler::call`] returns, rather than
+/// whenever the runtime schedules a new task: [`tokio::spawn`] never polls its future on the spot.
+fn poll_then_spawn(fut: impl Future<Output = ()> + Send + 'static) {
+    let mut fut = Box::pin(fut);
+    let mut cx = Context::from_waker(Waker::noop());
+
+    // Like in a task, a panic of the handler does not unwind into the caller.
+    let poll = catch_unwind(AssertUnwindSafe(|| fut.as_mut().poll(&mut cx)));
+    if poll.is_ok_and(|poll| poll.is_pending()) {
+        tokio::spawn(fut);
+    }
 }
 
 macro_rules! impl_middleware_async {
