@@ -878,7 +878,7 @@ impl<A: Adapter> Socket<A> {
     /// });
     /// ```
     pub fn close_connection(&self) {
-        for socket in self.esocket.data.get_sockets() {
+        for socket in self.connection().get_sockets() {
             if socket.connected() {
                 // The connection is closed anyway: the packet is sent on a best-effort basis.
                 let ns = socket.ns.path.clone();
@@ -1051,13 +1051,12 @@ impl<A: Adapter> Socket<A> {
         }
 
         // Once disconnected, the socket cannot join a room anymore: nothing is left behind.
-        self.remove();
+        self.ns.remove_socket(self);
     }
 
-    /// Removes the socket from its namespace and from its connection.
-    pub(crate) fn remove(&self) {
-        self.ns.remove_socket(self.id);
-        self.esocket.data.remove_socket(self);
+    /// The data of the engine.io connection of this socket.
+    pub(crate) fn connection(&self) -> &SocketData<A> {
+        &self.esocket.data
     }
 
     /// Called when the socket is gracefully disconnected from the server or the client
@@ -1091,8 +1090,8 @@ impl<A: Adapter> Socket<A> {
         };
 
         match handler {
-            Some(handler) => handler.call_with_defer(self, reason, |s| s.remove()),
-            None => self.remove(),
+            Some(handler) => handler.call_with_defer(self, reason, |s| s.ns.remove_socket(&s)),
+            None => self.ns.remove_socket(&self),
         }
     }
 
@@ -1426,7 +1425,7 @@ mod test {
         first
             .clone()
             .disconnect_with(DisconnectReason::TransportClose);
-        first.remove();
+        ns.remove_socket(&first);
         tokio::task::yield_now().await;
 
         assert!(Arc::ptr_eq(&second, &ns.get_socket(second.id).unwrap()));

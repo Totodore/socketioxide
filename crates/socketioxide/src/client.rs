@@ -290,7 +290,7 @@ impl<A: Adapter> SocketData<A> {
 
     /// Removes this socket, and not another one of the namespace with the same id.
     ///
-    /// A socket holds its connection: it must be removed for both to be dropped.
+    /// Only called by [`Namespace::remove_socket`], which removes it from its namespace too.
     pub(crate) fn remove_socket(&self, socket: &Socket<A>) {
         let mut nsps = self.nsps.lock().unwrap();
         nsps.sockets.retain(|s| !std::ptr::eq(s.as_ref(), socket));

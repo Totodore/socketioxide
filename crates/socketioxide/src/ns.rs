@@ -183,14 +183,20 @@ impl<A: Adapter> Namespace<A> {
         Ok(())
     }
 
-    /// Removes a socket from a namespace
-    pub fn remove_socket(&self, sid: Sid) {
+    /// Removes a socket from the namespace and from its connection.
+    ///
+    /// The socket is in both since [`Self::connect`]: this is the only way out of either, so
+    /// that they stay in sync. A socket holds its connection: it must be removed from it for
+    /// both to be dropped.
+    pub fn remove_socket(&self, socket: &Socket<A>) {
+        let sid = socket.id;
         tracing::trace!(%sid, ns = %self.path, "removing socket from namespace");
 
         // The socket is removed from the namespace before its rooms: the operators only change
         // the rooms of the sockets of the namespace, so nothing is added once they are removed.
         self.sockets.write().unwrap().remove(&sid);
         self.adapter.get_local().del_all(sid);
+        socket.connection().remove_socket(socket);
     }
 
     pub fn get_socket(&self, sid: Sid) -> Result<Arc<Socket<A>>, Error> {
@@ -574,7 +580,7 @@ mod tests {
 
         assert!(ns.clone().connect(esocket.clone(), None).await.is_ok());
         let first = esocket.data.get_socket("/").unwrap();
-        first.remove();
+        ns.remove_socket(&first);
 
         assert!(ns.clone().connect(esocket.clone(), None).await.is_ok());
         assert_eq!(calls.load(Ordering::SeqCst), 2);
