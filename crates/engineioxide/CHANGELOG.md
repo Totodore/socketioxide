@@ -3,8 +3,8 @@
 * chore(*breaking*): remove the `tracing` feature. `tracing` is now a regular dependency and logs are always emitted.
 Remove `"tracing"` from the features of `engineioxide` in your `Cargo.toml` [#842](https://github.com/Totodore/socketioxide/pull/842).
 * fix: a failed websocket upgrade closed the session of the client. Its polling transport is now kept [#808](https://github.com/Totodore/socketioxide/pull/808).
-* fix: a websocket client that stopped reading its connection could block the end of its session.
-The server now gives it 1 second to read its last packets and the close frame [#805](https://github.com/Totodore/socketioxide/pull/805).
+* fix: a websocket client that stopped reading its connection could block the end of its session
+ [#805](https://github.com/Totodore/socketioxide/pull/805).
 * deps: bump `engineioxide-core` to 0.3
 
 # engineioxide 0.17.9

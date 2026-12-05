@@ -1,7 +1,7 @@
 # socketioxide-redis 0.5.0
 * refactor: the operations forwarded to the other nodes come from the `RemoteOperations` trait of `socketioxide-core`.
 `InitRes` is now an alias of `socketioxide_core::adapter::remote::InitRes` [#824](https://github.com/Totodore/socketioxide/pull/824).
-* deps(*breaking*): bump `socketioxide-core` to 0.21, which `socketioxide` 0.19 requires
+* deps(*breaking*): bump `socketioxide-core` to 0.21. This version only works with `socketioxide` 0.19.
 
 # socketioxide-redis 0.4.4
 * fix: the fred driver stopped the delivery of cluster messages for every namespace when a handler channel was full or closed [#799](https://github.com/Totodore/socketioxide/pull/799).
