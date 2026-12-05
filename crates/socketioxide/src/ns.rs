@@ -150,8 +150,8 @@ impl<A: Adapter> Namespace<A> {
 
             // user middleware code might have made the socket join some
             // room in the local/remote adapter. The socket never enters `self.sockets`,
-            // so nothing else will ever clean it up.
-            self.remove_socket(sid);
+            // so nothing else will ever clean it up. Once disconnected, it cannot join a room anymore.
+            socket.cancel_connect();
 
             let data = e.to_string();
             if let Err(_e) = socket.send(Packet::connect_error(self.path.clone(), data)) {
@@ -173,7 +173,7 @@ impl<A: Adapter> Namespace<A> {
             #[cfg(feature = "tracing")]
             tracing::debug!(%sid, "error sending connect packet: {_e}");
 
-            self.remove_socket(sid);
+            socket.cancel_connect();
             esocket.close(engineioxide::DisconnectReason::TransportError);
 
             return Err(ConnectFail);
@@ -189,6 +189,8 @@ impl<A: Adapter> Namespace<A> {
         #[cfg(feature = "tracing")]
         tracing::trace!(?sid, ?self.path, "removing socket from namespace");
 
+        // The socket is removed from the namespace before its rooms: the operators only change
+        // the rooms of the sockets of the namespace, so nothing is added once they are removed.
         self.sockets.write().unwrap().remove(&sid);
         self.adapter.get_local().del_all(sid);
     }

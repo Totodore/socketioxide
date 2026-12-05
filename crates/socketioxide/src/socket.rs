@@ -6,7 +6,7 @@ use std::{
     fmt::{self, Debug},
     future::Future,
     sync::{
-        Arc, Mutex, RwLock,
+        Arc, Mutex, RwLock, RwLockReadGuard,
         atomic::{AtomicI64, AtomicUsize, Ordering},
     },
     time::Duration,
@@ -324,8 +324,9 @@ struct SocketState<A: Adapter> {
 ///   and [message handlers](crate::handler::message). You can send and receive events.
 /// * **Disconnected**: the socket left its namespace, see [`DisconnectReason`] for the possible
 ///   reasons. This is the state of the socket given to your
-///   [disconnect handler](crate::handler::disconnect). You cannot send it anything anymore,
-///   but its [`rooms`](Self::rooms) are still available until the end of the disconnect handler.
+///   [disconnect handler](crate::handler::disconnect). You cannot send it anything
+///   or change its rooms anymore, but its [`rooms`](Self::rooms) are still available
+///   until the end of the disconnect handler.
 ///
 /// Handlers run in their own task and the client can leave at any time: the socket given to a
 /// connect or message handler may already be disconnected. In this case [`emit`](Self::emit)
@@ -634,8 +635,12 @@ impl<A: Adapter> Socket<A> {
     /// let (_, io) = SocketIo::new_svc();
     /// io.ns("/", async |s: SocketRef| s.on("test", handler));
     /// ```
+    ///
+    /// It does nothing if the socket is disconnected from its namespace.
     pub fn join(&self, rooms: impl RoomParam) {
-        self.ns.adapter.get_local().add_all(self.id, rooms)
+        if let Some(_state) = self.rooms_guard() {
+            self.ns.adapter.get_local().add_all(self.id, rooms)
+        }
     }
 
     /// # Remove the current socket from the specified room(s).
@@ -651,13 +656,33 @@ impl<A: Adapter> Socket<A> {
     /// let (_, io) = SocketIo::new_svc();
     /// io.ns("/", async |s: SocketRef| s.on("test", handler));
     /// ```
+    ///
+    /// It does nothing if the socket is disconnected from its namespace.
     pub fn leave(&self, rooms: impl RoomParam) {
-        self.ns.adapter.get_local().del(self.id, rooms)
+        if let Some(_state) = self.rooms_guard() {
+            self.ns.adapter.get_local().del(self.id, rooms)
+        }
     }
 
     /// # Remove the current socket from all its rooms.
+    ///
+    /// It does nothing if the socket is disconnected from its namespace.
     pub fn leave_all(&self) {
-        self.ns.adapter.get_local().del_all(self.id);
+        if let Some(_state) = self.rooms_guard() {
+            self.ns.adapter.get_local().del_all(self.id);
+        }
+    }
+
+    /// Lock the state of the socket to change its rooms, unless the socket is disconnected.
+    fn rooms_guard(&self) -> Option<RwLockReadGuard<'_, SocketState<A>>> {
+        // Ideally we should protect the actually written data with the guard :/
+        // But the initial adapter architecture does not allow this. It requires a complete refactor.
+        let state = self.state.read().unwrap();
+
+        match state.lifecycle {
+            Lifecycle::Created | Lifecycle::Connected => Some(state),
+            Lifecycle::Disconnected(_) => None,
+        }
     }
 
     /// # Get all room names this socket is connected to.
@@ -953,6 +978,26 @@ impl<A: Adapter> Socket<A> {
                 rx
             }
         }
+    }
+
+    /// Disconnect a socket which could not be connected to its namespace
+    ///
+    /// The socket was never connected: its disconnect handler is not called.
+    pub(crate) fn cancel_connect(&self) {
+        {
+            let mut state = self.state.write().unwrap();
+
+            match state.lifecycle {
+                Lifecycle::Created => {
+                    state.disconnect_handler = None;
+                    state.lifecycle = Lifecycle::Disconnected(None);
+                }
+                Lifecycle::Disconnected(_) | Lifecycle::Connected => {}
+            }
+        }
+
+        // Once disconnected, the socket cannot join a room anymore: nothing is left behind.
+        self.ns.remove_socket(self.id);
     }
 
     /// Called when the socket is gracefully disconnected from the server or the client
@@ -1312,5 +1357,19 @@ mod test {
 
         assert!(Arc::ptr_eq(&second, &ns.get_socket(sid).unwrap()));
         assert!(second.connected());
+    }
+
+    /// A socket can be closed between its insertion in the namespace and its connect packet:
+    /// the connection is then cancelled on a socket which is already disconnected.
+    #[tokio::test]
+    async fn cancel_connect_on_a_closed_socket() {
+        let socket = created_socket();
+        socket.join("room1");
+        socket.clone().close(DisconnectReason::TransportClose);
+        assert!(matches!(socket.connect(), Err(SocketError::Closed)));
+
+        socket.cancel_connect();
+        assert!(!socket.connected());
+        assert!(socket.rooms().is_empty());
     }
 }
