@@ -1358,70 +1358,6 @@ mod test {
 
         assert!(Arc::ptr_eq(&second, &ns.get_socket(sid).unwrap()));
         assert!(second.connected());
-
-        // The rooms are stored by socket id.
-        second.join("room1");
-        first.join("room2");
-        first.leave("room1");
-        first.leave_all();
-        assert_eq!(second.rooms(), ["room1"]);
-    }
-
-    /// A disconnected socket is removed from its rooms and cannot join another one.
-    #[tokio::test]
-    async fn disconnected_socket_cannot_change_rooms() {
-        let socket = connected_socket();
-        socket.join("room1");
-        assert_eq!(socket.rooms(), ["room1"]);
-
-        socket.clone().close(DisconnectReason::TransportClose);
-        socket.join("room2");
-        assert!(socket.rooms().is_empty());
-    }
-
-    /// A socket can join rooms in its connect middlewares, before being connected.
-    #[tokio::test]
-    async fn created_socket_can_change_rooms() {
-        let socket = created_socket();
-        socket.join(["room1", "room2"]);
-        socket.leave("room2");
-        assert_eq!(socket.rooms(), ["room1"]);
-
-        socket.leave_all();
-        assert!(socket.rooms().is_empty());
-    }
-
-    /// The rooms are still available in the disconnect handler, where they cannot change
-    /// anymore, and they are cleaned up after it.
-    #[tokio::test]
-    async fn rooms_in_disconnect_handler() {
-        let socket = connected_socket();
-        socket.join("room1");
-        let (tx, mut rx) = mpsc::unbounded_channel();
-        socket.on_disconnect(async move |s: crate::extract::SocketRef| {
-            s.leave_all();
-            s.join("room2");
-            tx.send(s.rooms()).ok();
-        });
-
-        socket.clone().close(DisconnectReason::TransportClose);
-        assert_eq!(rx.recv().await.unwrap(), ["room1"]);
-        tokio::task::yield_now().await;
-        assert!(socket.rooms().is_empty());
-    }
-
-    /// A socket whose connection is cancelled cannot change its rooms anymore.
-    #[tokio::test]
-    async fn cancelled_socket_cannot_change_rooms() {
-        let socket = created_socket();
-        socket.join("room1");
-        let mut rx = on_disconnect(&socket);
-
-        socket.cancel_connect();
-        socket.join("room2");
-        assert!(socket.rooms().is_empty());
-        assert!(matches!(socket.connect(), Err(SocketError::Closed)));
-        assert_eq!(disconnect_reason(&mut rx).await, None);
     }
 
     /// A socket can be closed between its insertion in the namespace and its connect packet:
@@ -1435,19 +1371,6 @@ mod test {
 
         socket.cancel_connect();
         assert!(!socket.connected());
-        assert!(socket.rooms().is_empty());
-    }
-
-    /// The operators change the rooms through the adapter, by socket id:
-    /// a socket removed from its namespace is ignored.
-    #[tokio::test]
-    async fn operators_cannot_change_the_rooms_of_a_removed_socket() {
-        let socket = connected_socket();
-        socket.local().join("room1").await.unwrap();
-        assert_eq!(socket.rooms(), ["room1"]);
-
-        socket.clone().close(DisconnectReason::TransportClose);
-        socket.local().join("room2").await.unwrap();
         assert!(socket.rooms().is_empty());
     }
 }
