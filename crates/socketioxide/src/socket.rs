@@ -932,7 +932,7 @@ impl<A: Adapter> Socket<A> {
     /// It maybe also close when the underlying transport is closed or failed.
     ///
     /// Only the first call has an effect. The disconnect handler is called if the socket was
-    /// connected, otherwise the pending connection is cancelled.
+    /// connected, otherwise the connection of the created socket is cancelled.
     pub(crate) fn close(self: Arc<Self>, reason: DisconnectReason) {
         let handler = {
             let mut state = self.state.write().unwrap();
@@ -1083,7 +1083,7 @@ mod test {
     }
 
     /// A socket which is not connected yet, as in a connect middleware.
-    fn pending_socket() -> Arc<Socket> {
+    fn created_socket() -> Arc<Socket> {
         let sid = Sid::new();
         let ns = Namespace::<LocalAdapter>::new_dummy([]);
         let esocket = engineioxide::Socket::new_dummy(sid, Box::new(|_, _| ()));
@@ -1183,7 +1183,7 @@ mod test {
 
     #[tokio::test]
     async fn connect_sends_the_connect_packet_once() {
-        let socket = pending_socket();
+        let socket = created_socket();
         assert!(!socket.connected());
 
         socket.connect().unwrap();
@@ -1227,8 +1227,8 @@ mod test {
 
     /// A socket closed before being connected was never in its namespace for the user.
     #[tokio::test]
-    async fn pending_socket_is_not_disconnected() {
-        let socket = pending_socket();
+    async fn created_socket_is_not_disconnected() {
+        let socket = created_socket();
         let mut rx = on_disconnect(&socket);
 
         socket.clone().close(DisconnectReason::TransportClose);
@@ -1236,15 +1236,15 @@ mod test {
         assert_eq!(disconnect_reason(&mut rx).await, None);
         assert_eq!(disconnect_reason(&mut late_rx).await, None);
 
-        // The pending connection is cancelled.
+        // The connection of the created socket is cancelled.
         let res = socket.connect();
         assert!(matches!(res, Err(SocketError::Closed)));
         assert!(!socket.connected());
     }
 
     #[tokio::test]
-    async fn disconnect_does_nothing_on_a_pending_socket() {
-        let socket = pending_socket();
+    async fn disconnect_does_nothing_on_a_created_socket() {
+        let socket = created_socket();
         let mut rx = on_disconnect(&socket);
 
         socket.clone().disconnect().unwrap();
