@@ -26,7 +26,7 @@ use crate::{
     operators::BroadcastOperators,
     parser::Parser,
     service::SocketIoService,
-    socket::RemoteSocket,
+    socket::{RemoteSocket, Socket},
 };
 
 /// The parser to use to encode and decode socket.io packets
@@ -690,6 +690,11 @@ impl<A: Adapter> SocketIo<A> {
     #[cfg(feature = "state")]
     pub(crate) fn get_state<T: Clone + 'static>(&self) -> Option<T> {
         self.0.state.try_get::<T>().cloned()
+    }
+
+    /// Get the sockets of the given engine.io connection: one for each namespace it joined.
+    pub(crate) fn get_sockets(&self, sid: Sid) -> Vec<Arc<Socket<A>>> {
+        self.0.get_sockets(sid)
     }
 
     /// Returns a new operator on the given namespace
