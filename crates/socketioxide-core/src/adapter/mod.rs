@@ -204,6 +204,7 @@ pub trait SocketEmitter: Send + Sync + 'static {
     /// Get all the socket ids in the namespace.
     fn get_all_sids(&self, filter: impl Fn(&Sid) -> bool) -> Vec<Sid>;
     /// Get the socket data that match the list of socket ids.
+    /// The ids of the sockets which are not in the namespace are ignored.
     fn get_remote_sockets(&self, sids: BroadcastIter<'_>) -> Vec<RemoteSocketData>;
     /// Send data to the list of socket ids.
     fn send_many(&self, sids: BroadcastIter<'_>, data: Value) -> Result<(), Vec<SocketError>>;
@@ -492,7 +493,11 @@ impl<E: SocketEmitter> CoreLocalAdapter<E> {
         let mut room_map = self.rooms.write().unwrap();
         let mut socket_map = self.sockets.write().unwrap();
         // Here we have to collect sids, because we are going to modify the rooms map.
-        let sids = self.apply_opts(&opts, &room_map).collect::<Vec<_>>();
+        let sids = self.apply_room_opts(&opts, &room_map);
+        if sids.is_empty() {
+            // Without this, the rooms would be created empty and never removed.
+            return;
+        }
         for sid in &sids {
             let entry = socket_map.entry(*sid).or_default();
             for room in &rooms {
@@ -512,7 +517,7 @@ impl<E: SocketEmitter> CoreLocalAdapter<E> {
         let rooms: Vec<Room> = rooms.into_room_iter().collect();
         let mut rooms_map = self.rooms.write().unwrap();
         let mut socket_map = self.sockets.write().unwrap();
-        let sids = self.apply_opts(&opts, &rooms_map).collect::<Vec<_>>();
+        let sids = self.apply_room_opts(&opts, &rooms_map);
         for room in rooms {
             for sid in &sids {
                 remove_and_clean_entry(socket_map.entry(*sid), &room, || ());
@@ -637,6 +642,30 @@ impl<E: SocketEmitter> CoreLocalAdapter<E> {
             InnerBroadcastIter::Single(id).into()
         } else {
             InnerBroadcastIter::None.into()
+        }
+    }
+
+    /// Returns the ids of the sockets that match the [`BroadcastOptions`]
+    /// and whose rooms can be changed.
+    ///
+    /// The rooms of a socket are removed once, when it leaves its namespace: nothing would
+    /// remove the rooms added to it afterwards. The sockets selected from the rooms or from
+    /// the namespace are still in it, but a socket targeted by its id may be gone.
+    ///
+    /// The lock on the rooms must be held from this call to the end of their change:
+    /// a socket is removed from its namespace before its rooms, so the rooms of a socket
+    /// still in the namespace here are removed after the change.
+    fn apply_room_opts(
+        &self,
+        opts: &BroadcastOptions,
+        rooms: &HashMap<Room, HashSet<Sid>>,
+    ) -> Vec<Sid> {
+        let sids = self.apply_opts(opts, rooms);
+        if matches!(sids.inner, InnerBroadcastIter::Single(_)) {
+            let sockets = self.emitter.get_remote_sockets(sids);
+            sockets.into_iter().map(|socket| socket.id).collect()
+        } else {
+            sids.collect()
         }
     }
 }
@@ -791,12 +820,13 @@ pub(crate) mod test {
         }
 
         fn get_remote_sockets(&self, sids: BroadcastIter<'_>) -> Vec<RemoteSocketData> {
-            sids.map(|id| RemoteSocketData {
-                id,
-                server_id: Uid::ZERO,
-                ns: self.path.clone(),
-            })
-            .collect()
+            sids.filter(|id| self.sockets.contains(id))
+                .map(|id| RemoteSocketData {
+                    id,
+                    server_id: Uid::ZERO,
+                    ns: self.path.clone(),
+                })
+                .collect()
         }
 
         fn send_many(&self, _: BroadcastIter<'_>, _: Value) -> Result<(), Vec<SocketError>> {
@@ -1197,5 +1227,22 @@ pub(crate) mod test {
         assert!(!opts.is_local(Uid::new()));
         let opts = BroadcastOptions::new(Sid::new());
         assert!(!opts.is_local(Uid::new()));
+    }
+
+    /// A socket targeted by its id may have left its namespace, where its rooms were removed:
+    /// nothing would remove the rooms added to it afterwards.
+    #[test]
+    fn room_changes_ignore_a_socket_missing_from_the_namespace() {
+        let [socket, gone] = [Sid::new(), Sid::new()];
+        let adapter = create_adapter([socket]);
+
+        adapter.add_sockets(BroadcastOptions::new(gone), "room1");
+        assert!(adapter.socket_rooms(gone).is_empty());
+        assert!(adapter.rooms.read().unwrap().is_empty());
+
+        adapter.add_sockets(BroadcastOptions::new(socket), ["room1", "room2"]);
+        adapter.del_sockets(BroadcastOptions::new(socket), "room2");
+        let rooms = adapter.socket_rooms(socket);
+        assert_eq!(rooms.into_iter().collect::<Vec<_>>(), ["room1"]);
     }
 }

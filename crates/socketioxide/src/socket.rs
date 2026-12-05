@@ -1437,4 +1437,17 @@ mod test {
         assert!(!socket.connected());
         assert!(socket.rooms().is_empty());
     }
+
+    /// The operators change the rooms through the adapter, by socket id:
+    /// a socket removed from its namespace is ignored.
+    #[tokio::test]
+    async fn operators_cannot_change_the_rooms_of_a_removed_socket() {
+        let socket = connected_socket();
+        socket.local().join("room1").await.unwrap();
+        assert_eq!(socket.rooms(), ["room1"]);
+
+        socket.clone().close(DisconnectReason::TransportClose);
+        socket.local().join("room2").await.unwrap();
+        assert!(socket.rooms().is_empty());
+    }
 }
