@@ -22,7 +22,7 @@ use crate::{
     handler::ConnectHandler,
     ns::{Namespace, NamespaceCtr},
     parser::{ParseError, Parser},
-    socket::DisconnectReason,
+    socket::{DisconnectReason, Socket},
 };
 
 pub struct Client<A: Adapter> {
@@ -192,6 +192,14 @@ impl<A: Adapter> Client<A> {
         self.nsps.read().unwrap().get(path).cloned()
     }
 
+    /// Get the sockets of the given engine.io connection: one for each namespace it joined.
+    pub(crate) fn get_sockets(&self, sid: Sid) -> Vec<Arc<Socket<A>>> {
+        let nsps = self.nsps.read().unwrap();
+        nsps.values()
+            .filter_map(|ns| ns.get_socket(sid).ok())
+            .collect()
+    }
+
     /// Closes all engine.io connections and all clients
     #[cfg_attr(feature = "tracing", tracing::instrument(skip(self)))]
     pub(crate) async fn close(&self) {
@@ -266,17 +274,10 @@ impl<A: Adapter> EngineIoHandler for Client<A> {
     fn on_disconnect(&self, socket: Arc<EIoSocket<SocketData<A>>>, reason: EIoDisconnectReason) {
         #[cfg(feature = "tracing")]
         tracing::debug!("eio socket disconnected");
-        let socks: Vec<_> = self
-            .nsps
-            .read()
-            .unwrap()
-            .values()
-            .filter_map(|ns| ns.get_socket(socket.id).ok())
-            .collect();
-
-        let _cnt = socks
+        let _cnt = self
+            .get_sockets(socket.id)
             .into_iter()
-            .map(|s| s.close(reason.clone().into()))
+            .map(|s| s.disconnect_with(reason.clone().into()))
             .count();
 
         #[cfg(feature = "tracing")]

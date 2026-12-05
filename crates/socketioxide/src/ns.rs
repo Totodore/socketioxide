@@ -238,15 +238,13 @@ impl<A: Adapter> Namespace<A> {
         #[cfg(feature = "tracing")]
         tracing::debug!(?self.path, "closing {} sockets in namespace", sockets.len());
 
+        // The sockets are disconnected here: once the namespace is removed from the client,
+        // they cannot be found anymore when their connection is closed.
+        for s in sockets.values() {
+            s.clone().disconnect_with(reason);
+        }
         if reason == DisconnectReason::ClosingServer {
-            // When closing the underlying transport, this will indirectly close the socket
-            // Therefore there is no need to manually call `s.close()`.
-            future::join_all(sockets.values().map(|s| s.close_underlying_transport())).await;
-        } else {
-            for s in sockets.into_values() {
-                let _sid = s.id;
-                s.close(reason);
-            }
+            future::join_all(sockets.values().map(|s| s.closing_server())).await;
         }
         #[cfg(feature = "tracing")]
         tracing::debug!(?self.path, "all sockets in namespace closed");
