@@ -6,7 +6,7 @@ use std::{
     fmt::{self, Debug},
     future::Future,
     sync::{
-        Arc, Mutex, RwLock, RwLockReadGuard,
+        Arc, Mutex, RwLock,
         atomic::{AtomicI64, AtomicUsize, Ordering},
     },
     time::Duration,
@@ -604,13 +604,8 @@ impl<A: Adapter> Socket<A> {
     /// let (_, io) = SocketIo::new_svc();
     /// io.ns("/", async |s: SocketRef| s.on("test", handler));
     /// ```
-    ///
-    /// It does nothing if the socket is disconnected from its namespace:
-    /// it is removed from all its rooms and cannot join another one.
     pub fn join(&self, rooms: impl RoomParam) {
-        if let Some(_state) = self.rooms_guard() {
-            self.ns.adapter.get_local().add_all(self.id, rooms)
-        }
+        self.ns.adapter.get_local().add_all(self.id, rooms)
     }
 
     /// # Remove the current socket from the specified room(s).
@@ -626,32 +621,13 @@ impl<A: Adapter> Socket<A> {
     /// let (_, io) = SocketIo::new_svc();
     /// io.ns("/", async |s: SocketRef| s.on("test", handler));
     /// ```
-    ///
-    /// It does nothing if the socket is disconnected from its namespace.
     pub fn leave(&self, rooms: impl RoomParam) {
-        if let Some(_state) = self.rooms_guard() {
-            self.ns.adapter.get_local().del(self.id, rooms)
-        }
+        self.ns.adapter.get_local().del(self.id, rooms)
     }
 
     /// # Remove the current socket from all its rooms.
-    ///
-    /// It does nothing if the socket is disconnected from its namespace.
     pub fn leave_all(&self) {
-        if let Some(_state) = self.rooms_guard() {
-            self.ns.adapter.get_local().del_all(self.id);
-        }
-    }
-
-    /// Lock the state of the socket to change its rooms, unless the socket is closed.
-    ///
-    /// The rooms are stored by socket id, and a client joining the namespace again gets
-    /// a new socket with the same id: a closed socket must not change them anymore.
-    /// The socket cannot be closed while the lock is held, so the cleanup of its rooms
-    /// always comes after their last change.
-    fn rooms_guard(&self) -> Option<RwLockReadGuard<'_, SocketState<A>>> {
-        let state = self.state.read().unwrap();
-        (!matches!(state.lifecycle, Lifecycle::Disconnected(_))).then_some(state)
+        self.ns.adapter.get_local().del_all(self.id);
     }
 
     /// # Get all room names this socket is connected to.
@@ -887,21 +863,6 @@ impl<A: Adapter> Socket<A> {
                 rx
             }
         }
-    }
-
-    /// Close a socket which could not be connected to its namespace
-    /// and remove what its connect middlewares may have left in the namespace.
-    ///
-    /// The socket was never connected: its disconnect handler is not called.
-    pub(crate) fn cancel_connect(&self) {
-        {
-            let mut state = self.state.write().unwrap();
-            if matches!(state.lifecycle, Lifecycle::Created) {
-                state.lifecycle = Lifecycle::Disconnected(None);
-                state.disconnect_handler = None;
-            }
-        }
-        self.ns.remove_socket(self.id);
     }
 
     /// Called when the socket is gracefully disconnected from the server or the client
@@ -1257,55 +1218,5 @@ mod test {
 
         assert!(Arc::ptr_eq(&second, &ns.get_socket(sid).unwrap()));
         assert!(second.connected());
-
-        // The rooms are stored by socket id.
-        second.join("room1");
-        first.join("room2");
-        first.leave("room1");
-        first.leave_all();
-        assert_eq!(second.rooms(), ["room1"]);
-    }
-
-    /// A closed socket is removed from its rooms and cannot join another one.
-    #[tokio::test]
-    async fn closed_socket_cannot_change_rooms() {
-        let socket = connected_socket();
-        socket.join("room1");
-        assert_eq!(socket.rooms(), ["room1"]);
-
-        socket.clone().close(DisconnectReason::TransportClose);
-        socket.join("room2");
-        assert!(socket.rooms().is_empty());
-    }
-
-    /// A socket can join rooms in its connect middlewares, before being connected.
-    #[tokio::test]
-    async fn pending_socket_can_change_rooms() {
-        let socket = pending_socket();
-        socket.join(["room1", "room2"]);
-        socket.leave("room2");
-        assert_eq!(socket.rooms(), ["room1"]);
-
-        socket.leave_all();
-        assert!(socket.rooms().is_empty());
-    }
-
-    /// The rooms are still available in the disconnect handler, where they cannot change
-    /// anymore, and they are cleaned up after it.
-    #[tokio::test]
-    async fn rooms_in_disconnect_handler() {
-        let socket = connected_socket();
-        socket.join("room1");
-        let (tx, mut rx) = mpsc::unbounded_channel();
-        socket.on_disconnect(async move |s: crate::extract::SocketRef| {
-            s.leave_all();
-            s.join("room2");
-            tx.send(s.rooms()).ok();
-        });
-
-        socket.clone().close(DisconnectReason::TransportClose);
-        assert_eq!(rx.recv().await.unwrap(), ["room1"]);
-        tokio::task::yield_now().await;
-        assert!(socket.rooms().is_empty());
     }
 }
