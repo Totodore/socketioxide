@@ -26,7 +26,7 @@ use crate::{
     operators::BroadcastOperators,
     parser::Parser,
     service::SocketIoService,
-    socket::{RemoteSocket, Socket},
+    socket::RemoteSocket,
 };
 
 /// The parser to use to encode and decode socket.io packets
@@ -692,11 +692,6 @@ impl<A: Adapter> SocketIo<A> {
         self.0.state.try_get::<T>().cloned()
     }
 
-    /// Get the sockets of the given engine.io connection: one for each namespace it joined.
-    pub(crate) fn get_sockets(&self, sid: Sid) -> Vec<Arc<Socket<A>>> {
-        self.0.get_sockets(sid)
-    }
-
     /// Returns a new operator on the given namespace
     #[inline(always)]
     fn get_op(&self, path: &str) -> Option<BroadcastOperators<A>> {
@@ -897,15 +892,15 @@ mod tests {
         let sid = Sid::new();
         let (_, io) = SocketIo::new_svc();
         io.ns("/", async || {});
-        let socket = Socket::<SocketData<LocalAdapter>>::new_dummy(sid, Box::new(|_, _| {}));
-        socket.data.io.set(io.clone()).unwrap();
-        io.0.get_ns("/")
-            .unwrap()
-            .connect(sid, socket, None)
-            .await
-            .ok();
+        let esocket = Socket::<SocketData<LocalAdapter>>::new_dummy(sid, Box::new(|_, _| {}));
+        esocket.data.io.set(io.clone()).unwrap();
+        let ns = io.0.get_ns("/").unwrap();
+        ns.connect(esocket.clone(), None).await.ok();
 
-        assert!(io.get_socket(sid).is_some());
-        assert!(io.get_socket(Sid::new()).is_none());
+        // With the protocol v5, the socket has an id of its own, not the session id.
+        let id = esocket.data.get_socket("/").unwrap().id;
+        assert_ne!(id, sid);
+        assert!(io.get_socket(id).is_some());
+        assert!(io.get_socket(sid).is_none());
     }
 }

@@ -352,7 +352,11 @@ pub struct Socket<A: Adapter = LocalAdapter> {
     ack_sweep_at: AtomicUsize,
     ack_counter: AtomicI64,
     pub(crate) parser: Parser,
-    /// The socket id
+    /// The socket id.
+    ///
+    /// With the protocol v5, it is generated for each socket: the sockets of a connection
+    /// have an id of their own in each namespace, which is not the engine.io session id.
+    /// With the protocol v4, it is the engine.io session id.
     pub id: Sid,
 
     /// A type map of protocol extensions.
@@ -367,11 +371,16 @@ pub struct Socket<A: Adapter = LocalAdapter> {
 
 impl<A: Adapter> Socket<A> {
     pub(crate) fn new(
-        sid: Sid,
         ns: Arc<Namespace<A>>,
         esocket: Arc<engineioxide::Socket<SocketData<A>>>,
         parser: Parser,
     ) -> Self {
+        // The session id is the credential of the connection: with the protocol v5 it is not
+        // shared with the application, which can share the socket id with other clients.
+        let sid = match esocket.protocol.into() {
+            ProtocolVersion::V4 => esocket.id,
+            ProtocolVersion::V5 => Sid::new(),
+        };
         Self {
             ns,
             message_handlers: RwLock::new(HashMap::new()),
@@ -869,7 +878,7 @@ impl<A: Adapter> Socket<A> {
     /// });
     /// ```
     pub fn close_connection(&self) {
-        for socket in self.get_io().get_sockets(self.id) {
+        for socket in self.connection().get_sockets() {
             if socket.connected() {
                 // The connection is closed anyway: the packet is sent on a best-effort basis.
                 let ns = socket.ns.path.clone();
@@ -1042,7 +1051,12 @@ impl<A: Adapter> Socket<A> {
         }
 
         // Once disconnected, the socket cannot join a room anymore: nothing is left behind.
-        self.ns.remove_socket(self.id);
+        self.ns.remove_socket(self);
+    }
+
+    /// The data of the engine.io connection of this socket.
+    pub(crate) fn connection(&self) -> &SocketData<A> {
+        &self.esocket.data
     }
 
     /// Called when the socket is gracefully disconnected from the server or the client
@@ -1076,8 +1090,8 @@ impl<A: Adapter> Socket<A> {
         };
 
         match handler {
-            Some(handler) => handler.call_with_defer(self, reason, |s| s.ns.remove_socket(s.id)),
-            None => self.ns.remove_socket(self.id),
+            Some(handler) => handler.call_with_defer(self, reason, |s| s.ns.remove_socket(&s)),
+            None => self.ns.remove_socket(&self),
         }
     }
 
@@ -1153,7 +1167,6 @@ impl Socket<LocalAdapter> {
             std::default::Default::default(),
         )));
         let s = Socket::new(
-            sid,
             ns,
             engineioxide::Socket::new_dummy(sid, close_fn),
             Parser::default(),
@@ -1204,7 +1217,7 @@ mod test {
         let sid = Sid::new();
         let ns = Namespace::<LocalAdapter>::new_dummy([]);
         let esocket = engineioxide::Socket::new_dummy(sid, Box::new(|_, _| ()));
-        Socket::new(sid, ns, esocket, Parser::default()).into()
+        Socket::new(ns, esocket, Parser::default()).into()
     }
 
     /// Register a disconnect handler which sends the reason it is called with.
@@ -1382,8 +1395,8 @@ mod test {
         assert_eq!(reason, Some(DisconnectReason::ServerNSDisconnect));
     }
 
-    /// A client joining a namespace again gets a new socket with the same id:
-    /// the previous socket must not remove it from the namespace.
+    /// A client joining a namespace again gets a new socket, with an id of its own with the
+    /// protocol v5: the previous socket must not remove it from the namespace or the connection.
     #[tokio::test]
     async fn closed_socket_does_not_remove_its_successor() {
         let sid = Sid::new();
@@ -1391,16 +1404,19 @@ mod test {
         let ns = Namespace::<LocalAdapter>::new("/".into(), async || (), &(), &config);
         let esocket = engineioxide::Socket::new_dummy(sid, Box::new(|_, _| ()));
 
-        assert!(ns.clone().connect(sid, esocket.clone(), None).await.is_ok());
-        let first = ns.get_socket(sid).unwrap();
+        assert!(ns.clone().connect(esocket.clone(), None).await.is_ok());
+        let first = esocket.data.get_socket("/").unwrap();
         first
             .clone()
             .disconnect_with(DisconnectReason::ClientNSDisconnect);
-        assert!(ns.get_socket(sid).is_err());
+        assert!(ns.get_socket(first.id).is_err());
+        assert!(esocket.data.get_socket("/").is_none());
 
-        assert!(ns.clone().connect(sid, esocket, None).await.is_ok());
-        let second = ns.get_socket(sid).unwrap();
+        assert!(ns.clone().connect(esocket.clone(), None).await.is_ok());
+        let second = esocket.data.get_socket("/").unwrap();
         assert!(!Arc::ptr_eq(&first, &second));
+        assert_ne!(first.id, second.id);
+        assert_ne!(second.id, sid);
 
         let mut rx = on_disconnect(&first);
         let reason = disconnect_reason(&mut rx).await;
@@ -1409,9 +1425,11 @@ mod test {
         first
             .clone()
             .disconnect_with(DisconnectReason::TransportClose);
+        ns.remove_socket(&first);
         tokio::task::yield_now().await;
 
-        assert!(Arc::ptr_eq(&second, &ns.get_socket(sid).unwrap()));
+        assert!(Arc::ptr_eq(&second, &ns.get_socket(second.id).unwrap()));
+        assert!(Arc::ptr_eq(&second, &esocket.data.get_socket("/").unwrap()));
         assert!(second.connected());
     }
 
