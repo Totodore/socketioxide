@@ -150,7 +150,7 @@
 //! ### Extractor order
 //! Extractors are run in the order of their declaration in the handler signature.
 //! If an extractor returns an error, the handler won't be called and a `tracing::error!` call
-//! will be emitted if the `tracing` feature is enabled.
+//! will be emitted.
 //!
 //! For the [`MessageHandler`], some extractors require to _consume_ the event and therefore
 //! only implement the [`FromMessage`](handler::FromMessage) trait.
@@ -218,7 +218,7 @@
 //! If the data can't be serialized, a [`ParserError`] will be returned.
 //!
 //! If the socket is disconnected or the internal channel is full, a [`SendError`] will be returned.
-//! Moreover, a tracing log will be emitted if the `tracing` feature is enabled.
+//! Moreover, a [`tracing`] log will be emitted.
 //!
 //! #### Emitting with operators
 //! To configure the emit, you can chain [`Operators`](operators) methods to the emit call. With that you can easily configure the following options:
@@ -312,7 +312,6 @@
 //!
 //! ## [Feature flags](#feature-flags)
 //! * `v4`: enable support for the socket.io protocol v4
-//! * `tracing`: enable logging with [`tracing`] calls
 //! * `extensions`: enable per-socket state with the [`extensions`] module
 //! * `state`: enable global state management
 //! * `msgpack`: enable msgpack custom parser

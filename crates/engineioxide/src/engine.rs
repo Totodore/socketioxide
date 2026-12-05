@@ -75,13 +75,12 @@ impl<H: EngineIoHandler> EngineIo<H> {
     /// Close an engine.io session by removing the socket from the socket map and closing the socket.
     ///
     /// It should be the only way to close a session and to remove a socket from the socket map.
-    #[cfg_attr(feature = "tracing", tracing::instrument(skip(self)))]
+    #[tracing::instrument(skip(self, sid), fields(%sid))]
     pub fn close_session(&self, sid: Sid, reason: DisconnectReason) {
         let socket = { self.sockets.write().unwrap().remove(&sid) };
         let Some(socket) = socket else {
-            #[cfg(feature = "tracing")]
             tracing::debug!(
-                ?sid,
+                %sid,
                 socket_len = self.sockets.read().unwrap().len(),
                 "socket not found"
             );
@@ -101,15 +100,14 @@ impl<H: EngineIoHandler> EngineIo<H> {
             // immediately.
             socket.internal_rx.lock().await.buffered_rx.close();
 
-            #[cfg(feature = "tracing")]
             tracing::debug!(sid = %socket.id, "session closed, notifying handler");
             handler.on_disconnect(socket, reason);
         });
 
-        #[cfg(feature = "tracing")]
         tracing::debug!(
+            %sid,
             rem_sockets = self.sockets.read().unwrap().len(),
-            "remaining sockets",
+            "remaining sockets"
         );
     }
 }

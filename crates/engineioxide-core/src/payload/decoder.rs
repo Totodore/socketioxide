@@ -49,9 +49,8 @@ where
             state.end_of_stream = true;
             return Ok(());
         }
-        Err(_e) => {
-            #[cfg(feature = "tracing")]
-            tracing::debug!("error reading body stream: {:?}", _e);
+        Err(e) => {
+            tracing::debug!(?e, "error reading body stream");
             Err(PacketParseError::InvalidPacketPayload)
         }
     }?;
@@ -73,7 +72,6 @@ where
     E: std::fmt::Debug,
 {
     use super::PACKET_SEPARATOR_V4;
-    #[cfg(feature = "tracing")]
     tracing::debug!("decoding payload with v4 decoder");
 
     let state = Payload::new(body);
@@ -89,12 +87,11 @@ where
             }
 
             // Read from the buffer until the packet separator is found
-            if let Err(_err) = (&mut state.buffer)
+            if let Err(err) = (&mut state.buffer)
                 .reader()
                 .read_until(PACKET_SEPARATOR_V4, &mut packet_buf)
             {
-                #[cfg(feature = "tracing")]
-                tracing::debug!("failed to read packet payload: {_err}");
+                tracing::debug!(%err, "failed to read packet payload");
 
                 break Some((Err(PacketParseError::InvalidPacketPayload), state));
             }
@@ -136,7 +133,6 @@ where
     };
 
     let state = Payload::new(body);
-    #[cfg(feature = "tracing")]
     tracing::debug!("decoding payload with v3 binary decoder");
 
     futures_util::stream::unfold(state, move |mut state| async move {
@@ -155,12 +151,11 @@ where
             // If there is no packet_type found
             if packet_type.is_none() && state.buffer.remaining() > 0 {
                 // Read from the buffer until the packet separator is found
-                if let Err(_err) = (&mut state.buffer)
+                if let Err(err) = (&mut state.buffer)
                     .reader()
                     .read_until(BINARY_PACKET_SEPARATOR_V3, &mut packet_buf)
                 {
-                    #[cfg(feature = "tracing")]
-                    tracing::debug!("failed to read packet payload: {_err}");
+                    tracing::debug!(%err, "failed to read packet payload");
 
                     break Some((Err(PacketParseError::InvalidPacketPayload), state));
                 }
@@ -257,7 +252,6 @@ pub fn v3_string_decoder(
 
     use crate::payload::STRING_PACKET_SEPARATOR_V3;
 
-    #[cfg(feature = "tracing")]
     tracing::debug!("decoding payload with v3 string decoder");
     let state = Payload::new(body);
 
@@ -291,9 +285,8 @@ pub fn v3_string_decoder(
                         let available = match reader.fill_buf() {
                             Ok(n) => n,
                             Err(ref e) if e.kind() == ErrorKind::Interrupted => continue,
-                            Err(_err) => {
-                                #[cfg(feature = "tracing")]
-                                tracing::debug!("failed to read packet payload: {_err}");
+                            Err(err) => {
+                                tracing::debug!(%err, "failed to read packet payload");
 
                                 return Some((Err(PacketParseError::InvalidPacketPayload), state));
                             }

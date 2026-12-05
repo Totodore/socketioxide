@@ -49,7 +49,7 @@ async fn msg_handler(mut rx: broadcast::Receiver<Message>, handlers: Arc<RwLock<
                 if let Some((chan, data)) = read_msg(msg) {
                     if let Some(tx) = handlers.read().unwrap().get(&chan) {
                         if let Err(e) = tx.try_send((chan, data)) {
-                            tracing::warn!("fred driver dropped a message: {e}");
+                            tracing::warn!(%e, "fred driver dropped a message");
                         }
                     } else {
                         tracing::warn!(chan, "no handler for channel");
@@ -60,7 +60,7 @@ async fn msg_handler(mut rx: broadcast::Receiver<Message>, handlers: Arc<RwLock<
             // Therefore if it happens, we should just return.
             Err(broadcast::error::RecvError::Closed) => return,
             Err(broadcast::error::RecvError::Lagged(n)) => {
-                tracing::warn!("fred driver pubsub channel lagged by {}", n);
+                tracing::warn!(lagged = n, "fred driver pubsub channel lagged");
             }
         }
     }

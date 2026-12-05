@@ -12,9 +12,7 @@ publish = false
 
 [dependencies]
 bytes.workspace = true
-engineioxide = { path = "../../crates/engineioxide", default-features = false, features = [
-    "tracing",
-] }
+engineioxide = { path = "../../crates/engineioxide", default-features = false }
 hyper-util = { workspace = true, features = ["tokio"] }
 hyper = { workspace = true, features = ["server", "http1"] }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }

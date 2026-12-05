@@ -36,7 +36,7 @@ async fn dispatch_notifs(
 
     tracing::trace!(
         chan = notif.channel(),
-        "dispatching postgre notif to listeners"
+        "dispatching postgres notification to listeners"
     );
 
     if let Some((_, tx)) = listeners
@@ -46,10 +46,10 @@ async fn dispatch_notifs(
         .find(|(chan, _)| chan == notif.channel())
     {
         if let Err(e) = tx.try_send(notif) {
-            tracing::warn!("failed to send notification: {}", e);
+            tracing::warn!(%e, "failed to send notification");
         }
     } else {
-        tracing::debug!("no listener for channel {}", notif.channel());
+        tracing::debug!(chan = notif.channel(), "no listener for channel");
     }
 
     Ok(listeners)

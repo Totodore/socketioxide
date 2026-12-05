@@ -11,9 +11,7 @@ license.workspace = true
 publish = false
 
 [dependencies]
-socketioxide = { path = "../../crates/socketioxide", default-features = false, features = [
-    "tracing",
-] }
+socketioxide = { path = "../../crates/socketioxide", default-features = false }
 hyper-util = { workspace = true, features = ["tokio"] }
 hyper = { workspace = true, features = ["server", "http1"] }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }

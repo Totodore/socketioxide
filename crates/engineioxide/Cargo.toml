@@ -39,7 +39,7 @@ smallvec.workspace = true
 hyper-util = { workspace = true, features = ["tokio"] }
 
 # Tracing
-tracing = { workspace = true, optional = true }
+tracing.workspace = true
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["macros", "parking_lot"] }
@@ -51,7 +51,6 @@ tokio-util.workspace = true
 
 [features]
 v3 = ["engineioxide-core/v3"]
-tracing = ["dep:tracing", "engineioxide-core/tracing"]
 __test_harness = []
 
 [[bench]]

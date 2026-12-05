@@ -659,7 +659,7 @@ impl<E: SocketEmitter, D: Driver> CustomPostgresAdapter<E, D> {
                 };
 
                 tx.try_send(payload)
-                    .inspect_err(|err| tracing::debug!("failed to send response to handler: {err}"))
+                    .inspect_err(|err| tracing::debug!(%err, "failed to send response to handler"))
                     .ok();
             }
         };
@@ -766,12 +766,12 @@ impl<E: SocketEmitter, D: Driver> RemoteOperations<E> for CustomPostgresAdapter<
         let stream = stream
             .map(async move |payload| match payload {
                 ResponsePayload::Data(data) => serde_json::from_str::<Response<T>>(data.get())
-                    .inspect_err(|err| tracing::warn!("error decoding response: {err}"))
+                    .inspect_err(|err| tracing::warn!(%err, "error decoding response"))
                     .ok(),
                 ResponsePayload::Attachment { id, is_binary } => {
                     resolve_attachment(&self.driver, &self.config.table_name, id, is_binary)
                         .await
-                        .inspect_err(|err| tracing::warn!("error fetching attachment: {err}"))
+                        .inspect_err(|err| tracing::warn!(%err, "error fetching attachment"))
                         .ok()
                 }
             })
@@ -823,7 +823,7 @@ impl<E: SocketEmitter, D: Driver> HeartbeatSender for CustomPostgresAdapter<E, D
                 .await
                 .map_err(Error::Driver)?;
 
-            tracing::debug!("pushed attachment {id} for req {}", req.id);
+            tracing::debug!(id, req_id = %req.id, "pushed attachment");
 
             serde_json::to_string(&RequestPacket::<()>::RequestWithAttachment {
                 node_id,
@@ -868,7 +868,7 @@ impl<E: SocketEmitter, D: Driver> RemoteRequestHandler<E> for CustomPostgresAdap
         req_origin: Uid,
         res: Response<T>,
     ) -> impl Future<Output = Result<(), Error<D>>> + Send + 'static {
-        tracing::trace!(?res, "sending response for {req_id} req to {req_origin}");
+        tracing::trace!(%req_id, %req_origin, ?res, "sending response");
         let driver = self.driver.clone();
         let chan = self.get_response_chan(req_origin);
         let table = self.config.table_name.clone();
@@ -945,7 +945,7 @@ async fn resolve_ack_payload<D: Driver>(
             id,
             is_binary: true,
         } => {
-            tracing::debug!("resolving attachment {id}");
+            tracing::debug!(id, "resolving attachment");
             driver
                 .get_attachment(&table, id)
                 .await
@@ -966,7 +966,7 @@ async fn resolve_attachment<T: DeserializeOwned, D: Driver>(
         .get_attachment(table_name, id)
         .await
         .map_err(Error::Driver)?;
-    tracing::debug!("resolving attachment {id}");
+    tracing::debug!(id, "resolving attachment");
     if is_binary {
         Ok(rmp_serde::from_slice(&bytes)?)
     } else {

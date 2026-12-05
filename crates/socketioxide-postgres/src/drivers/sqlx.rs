@@ -62,9 +62,9 @@ impl Driver for SqlxDriver {
 
         let stream = listener.into_stream();
         let stream = stream.filter_map(async |res| {
-            res.inspect_err(|err| {
-                tracing::warn!("failed to pull sqlx notification from stream: {err}")
-            })
+            res.inspect_err(
+                |err| tracing::warn!(%err, "failed to pull sqlx notification from stream"),
+            )
             .ok()
         });
 

@@ -52,7 +52,6 @@ tokio = { workspace = true, features = [
     "rt-multi-thread",
 ] }
 socketioxide = { path = "../socketioxide", features = [
-    "tracing",
     "__test_harness",
 ] }
 engineioxide = { path = "../engineioxide" }

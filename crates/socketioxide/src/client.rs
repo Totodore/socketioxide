@@ -63,8 +63,7 @@ impl<A: Adapter> Client<A> {
         ns_path: &str,
         esocket: &Arc<engineioxide::Socket<SocketData<A>>>,
     ) {
-        #[cfg(feature = "tracing")]
-        tracing::debug!("auth: {:?}", auth);
+        tracing::debug!(sid = %esocket.id, ns = ns_path, ?auth, "socket connecting to namespace");
         let protocol: ProtocolVersion = esocket.protocol.into();
         let connect = async move |ns: Arc<Namespace<A>>, esocket: Arc<EIoSocket<SocketData<A>>>| {
             if ns.connect(esocket.id, esocket.clone(), auth).await.is_ok() {
@@ -90,9 +89,9 @@ impl<A: Adapter> Client<A> {
             // We "ask" the adapter implementation to manage the init response itself
             socketioxide_core::adapter::Spawnable::spawn(adapter.init(on_success));
         } else if protocol == ProtocolVersion::V4 && ns_path == "/" {
-            #[cfg(feature = "tracing")]
             tracing::error!(
-                "the root namespace \"/\" must be defined before any connection for protocol V4 (legacy)!"
+                sid = %esocket.id,
+                "the root namespace \"/\" must be defined before any connection for protocol v4 (legacy)"
             );
             esocket.close(EIoDisconnectReason::TransportClose);
         } else {
@@ -101,13 +100,19 @@ impl<A: Adapter> Client<A> {
                 .parser()
                 .encode(Packet::connect_error(path, "Invalid namespace"));
             let _ = match packet {
-                Value::Str(p, _) => esocket.emit(p).map_err(|_e| {
-                    #[cfg(feature = "tracing")]
-                    tracing::error!("error while sending invalid namespace packet: {}", _e);
+                Value::Str(p, _) => esocket.emit(p).map_err(|e| {
+                    tracing::error!(
+                        sid = %esocket.id,
+                        %e,
+                        "error while sending invalid namespace packet"
+                    );
                 }),
-                Value::Bytes(p) => esocket.emit_binary(p).map_err(|_e| {
-                    #[cfg(feature = "tracing")]
-                    tracing::error!("error while sending invalid namespace packet: {}", _e);
+                Value::Bytes(p) => esocket.emit_binary(p).map_err(|e| {
+                    tracing::error!(
+                        sid = %esocket.id,
+                        %e,
+                        "error while sending invalid namespace packet"
+                    );
                 }),
             };
         }
@@ -118,8 +123,7 @@ impl<A: Adapter> Client<A> {
         if let Some(ns) = self.get_ns(&packet.ns) {
             ns.recv(sid, packet.inner)
         } else {
-            #[cfg(feature = "tracing")]
-            tracing::debug!(?sid, "invalid namespace requested: {}", packet.ns);
+            tracing::debug!(%sid, ns = %packet.ns, "invalid namespace requested");
             Ok(())
         }
     }
@@ -127,15 +131,13 @@ impl<A: Adapter> Client<A> {
     /// Spawn a task that will close the socket if it is not connected to a namespace
     /// after the [`SocketIoConfig::connect_timeout`] duration
     fn spawn_connect_timeout_task(&self, socket: Arc<EIoSocket<SocketData<A>>>) {
-        #[cfg(feature = "tracing")]
-        tracing::debug!("spawning connect timeout task");
+        tracing::debug!(sid = %socket.id, "spawning connect timeout task");
         let (tx, rx) = oneshot::channel();
         socket.data.connect_recv_tx.lock().unwrap().replace(tx);
 
         tokio::spawn(
             tokio::time::timeout(self.config.connect_timeout, rx).map_err(move |_| {
-                #[cfg(feature = "tracing")]
-                tracing::debug!("connect timeout for socket {}", socket.id);
+                tracing::debug!(sid = %socket.id, "connect timeout");
                 socket.close(EIoDisconnectReason::TransportClose);
             }),
         );
@@ -147,8 +149,7 @@ impl<A: Adapter> Client<A> {
         C: ConnectHandler<A, T>,
         T: Send + Sync + 'static,
     {
-        #[cfg(feature = "tracing")]
-        tracing::debug!("adding namespace {}", path);
+        tracing::debug!(ns = %path, "adding namespace");
 
         let ns_path = Str::from(&path);
         let ns = Namespace::new(ns_path.clone(), callback, &self.adapter_state, &self.config);
@@ -164,8 +165,7 @@ impl<A: Adapter> Client<A> {
         C: ConnectHandler<A, T>,
         T: Send + Sync + 'static,
     {
-        #[cfg(feature = "tracing")]
-        tracing::debug!("adding dynamic namespace {}", &path);
+        tracing::debug!(ns = %path, "adding dynamic namespace");
 
         let ns = NamespaceCtr::new(callback);
         self.router.write().unwrap().insert(path, ns)
@@ -180,8 +180,7 @@ impl<A: Adapter> Client<A> {
             );
         }
 
-        #[cfg(feature = "tracing")]
-        tracing::debug!("deleting namespace {}", path);
+        tracing::debug!(ns = %path, "deleting namespace");
         if let Some(ns) = self.nsps.write().unwrap().remove(path) {
             ns.close(DisconnectReason::ServerNSDisconnect)
                 .now_or_never();
@@ -193,9 +192,8 @@ impl<A: Adapter> Client<A> {
     }
 
     /// Closes all engine.io connections and all clients
-    #[cfg_attr(feature = "tracing", tracing::instrument(skip(self)))]
+    #[tracing::instrument(skip(self))]
     pub(crate) async fn close(&self) {
-        #[cfg(feature = "tracing")]
         tracing::debug!("closing all namespaces");
         let ns = { std::mem::take(&mut *self.nsps.write().unwrap()) };
         futures_util::future::join_all(
@@ -203,7 +201,6 @@ impl<A: Adapter> Client<A> {
                 .map(|ns| ns.close(DisconnectReason::ClosingServer)),
         )
         .await;
-        #[cfg(feature = "tracing")]
         tracing::debug!("all namespaces closed");
     }
 
@@ -241,12 +238,11 @@ impl<A: Adapter> fmt::Debug for SocketData<A> {
 impl<A: Adapter> EngineIoHandler for Client<A> {
     type Data = SocketData<A>;
 
-    #[cfg_attr(feature = "tracing", tracing::instrument(skip(self, socket), fields(sid = socket.id.to_string())))]
+    #[tracing::instrument(skip(self, socket), fields(sid = %socket.id))]
     fn on_connect(self: Arc<Self>, socket: Arc<EIoSocket<SocketData<A>>>) {
         socket.data.io.set(SocketIo::from(self.clone())).ok();
 
-        #[cfg(feature = "tracing")]
-        tracing::debug!("eio socket connect");
+        tracing::debug!(sid = %socket.id, "eio socket connected");
 
         let protocol: ProtocolVersion = socket.protocol.into();
 
@@ -254,18 +250,16 @@ impl<A: Adapter> EngineIoHandler for Client<A> {
         // Because we connect by default to the root namespace, we should ensure before that the root namespace is defined
         match protocol {
             ProtocolVersion::V4 => {
-                #[cfg(feature = "tracing")]
-                tracing::debug!("connecting to default namespace for v4");
+                tracing::debug!(sid = %socket.id, "connecting to default namespace for v4");
                 self.sock_connect(None, "/", &socket);
             }
             ProtocolVersion::V5 => self.spawn_connect_timeout_task(socket),
         }
     }
 
-    #[cfg_attr(feature = "tracing", tracing::instrument(skip(self, socket), fields(sid = socket.id.to_string())))]
+    #[tracing::instrument(skip(self, socket), fields(sid = %socket.id))]
     fn on_disconnect(&self, socket: Arc<EIoSocket<SocketData<A>>>, reason: EIoDisconnectReason) {
-        #[cfg(feature = "tracing")]
-        tracing::debug!("eio socket disconnected");
+        tracing::debug!(sid = %socket.id, ?reason, "eio socket disconnected");
         let socks: Vec<_> = self
             .nsps
             .read()
@@ -274,18 +268,16 @@ impl<A: Adapter> EngineIoHandler for Client<A> {
             .filter_map(|ns| ns.get_socket(socket.id).ok())
             .collect();
 
-        let _cnt = socks
+        let count = socks
             .into_iter()
             .map(|s| s.close(reason.clone().into()))
             .count();
 
-        #[cfg(feature = "tracing")]
-        tracing::debug!("disconnect handle spawned for {_cnt} namespaces");
+        tracing::debug!(sid = %socket.id, count, "disconnect handlers spawned for namespaces");
     }
 
     fn on_message(self: &Arc<Self>, msg: Str, socket: Arc<EIoSocket<SocketData<A>>>) {
-        #[cfg(feature = "tracing")]
-        tracing::debug!("received message: {:?}", msg);
+        tracing::debug!(sid = %socket.id, ?msg, "received message");
         let packet = match self.parser().decode_str(
             &self.config.parse_config,
             &socket.data.parser_state,
@@ -293,15 +285,13 @@ impl<A: Adapter> EngineIoHandler for Client<A> {
         ) {
             Ok(packet) => packet,
             Err(ParseError::NeedsMoreBinaryData) => return,
-            Err(_e) => {
-                #[cfg(feature = "tracing")]
-                tracing::debug!("socket deserialization error: {}", _e);
+            Err(e) => {
+                tracing::debug!(sid = %socket.id, %e, "socket deserialization error");
                 socket.close(EIoDisconnectReason::PacketParsingError);
                 return;
             }
         };
-        #[cfg(feature = "tracing")]
-        tracing::debug!("Packet: {:?}", packet);
+        tracing::debug!(sid = %socket.id, ?packet, "decoded packet");
 
         let res: Result<(), Error> = match packet.inner {
             PacketData::Connect(auth) => {
@@ -311,12 +301,7 @@ impl<A: Adapter> EngineIoHandler for Client<A> {
             _ => self.sock_propagate_packet(packet, socket.id),
         };
         if let Err(ref err) = res {
-            #[cfg(feature = "tracing")]
-            tracing::debug!(
-                "error while processing packet to socket {}: {}",
-                socket.id,
-                err
-            );
+            tracing::debug!(sid = %socket.id, %err, "error while processing packet");
             if let Some(reason) = err.into() {
                 socket.close(reason);
             }
@@ -327,8 +312,7 @@ impl<A: Adapter> EngineIoHandler for Client<A> {
     ///
     /// If the packet is complete, it is propagated to the namespace
     fn on_binary(self: &Arc<Self>, data: Bytes, socket: Arc<EIoSocket<SocketData<A>>>) {
-        #[cfg(feature = "tracing")]
-        tracing::debug!("received binary: {:?}", &data);
+        tracing::debug!(sid = %socket.id, ?data, "received binary");
         let packet = match self.parser().decode_bin(
             &self.config.parse_config,
             &socket.data.parser_state,
@@ -336,9 +320,8 @@ impl<A: Adapter> EngineIoHandler for Client<A> {
         ) {
             Ok(packet) => packet,
             Err(ParseError::NeedsMoreBinaryData) => return,
-            Err(_e) => {
-                #[cfg(feature = "tracing")]
-                tracing::debug!("socket deserialization error: {}", _e);
+            Err(e) => {
+                tracing::debug!(sid = %socket.id, %e, "socket deserialization error");
                 socket.close(EIoDisconnectReason::PacketParsingError);
                 return;
             }
@@ -352,12 +335,7 @@ impl<A: Adapter> EngineIoHandler for Client<A> {
             _ => self.sock_propagate_packet(packet, socket.id),
         };
         if let Err(ref err) = res {
-            #[cfg(feature = "tracing")]
-            tracing::debug!(
-                "error while propagating packet to socket {}: {}",
-                socket.id,
-                err
-            );
+            tracing::debug!(sid = %socket.id, %err, "error while propagating packet");
             if let Some(reason) = err.into() {
                 socket.close(reason);
             }

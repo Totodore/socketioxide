@@ -561,8 +561,7 @@ impl<A: Adapter> Socket<A> {
         if let Some(reason) = reason {
             // The socket was closed before the registration of its handler.
             // It is already removed from its namespace so there is nothing to clean up after the handler.
-            #[cfg(feature = "tracing")]
-            tracing::trace!(?reason, sid = %self.id, "spawning late disconnect handler");
+            tracing::trace!(sid = %self.id, ?reason, "spawning late disconnect handler");
             handler.call_with_defer(self.clone(), reason, |_| ());
         }
     }
@@ -580,8 +579,7 @@ impl<A: Adapter> Socket<A> {
         let permit = match self.reserve() {
             Ok(permit) => permit,
             Err(e) => {
-                #[cfg(feature = "tracing")]
-                tracing::debug!("sending error during emit message: {e:?}");
+                tracing::debug!(sid = %self.id, ?e, "sending error during emit message");
                 return Err(SendError::Socket(e));
             }
         };
@@ -605,8 +603,7 @@ impl<A: Adapter> Socket<A> {
         let permit = match self.reserve() {
             Ok(permit) => permit,
             Err(e) => {
-                #[cfg(feature = "tracing")]
-                tracing::debug!("sending error during emit message: {e:?}");
+                tracing::debug!(sid = %self.id, ?e, "sending error during emit message");
                 return Err(SendError::Socket(e));
             }
         };
@@ -884,8 +881,7 @@ impl<A: Adapter> Socket<A> {
     /// Return a future that resolves when the underlying transport is closed.
     pub(crate) async fn close_underlying_transport(&self) {
         if !self.esocket.is_closed() {
-            #[cfg(feature = "tracing")]
-            tracing::debug!("closing underlying transport for socket: {}", self.id);
+            tracing::debug!(sid = %self.id, "closing underlying transport");
             self.esocket.close(EIoDisconnectReason::ClosingServer);
         }
         self.esocket.closed().await;
@@ -1050,19 +1046,16 @@ impl<A: Adapter> Socket<A> {
     }
 
     fn recv_event(self: Arc<Self>, data: Value, ack: Option<i64>) -> Result<(), Error> {
-        let event = self.parser.read_event(&data).map_err(|_e| {
-            #[cfg(feature = "tracing")]
-            tracing::debug!(?_e, "failed to read event");
+        let event = self.parser.read_event(&data).map_err(|e| {
+            tracing::debug!(sid = %self.id, ?e, "failed to read event");
             Error::InvalidEventName
         })?;
-        #[cfg(feature = "tracing")]
-        tracing::debug!(?event, "reading");
+        tracing::debug!(sid = %self.id, ?event, "reading event");
         if let Some(handler) = self.message_handlers.read().unwrap().get(event) {
             handler.call(self.clone(), data, ack);
         } else if let Some(fallback) = self.fallback_message_handler.read().unwrap().as_ref() {
             fallback.call(self.clone(), data, ack);
         } else {
-            #[cfg(feature = "tracing")]
             tracing::debug!(sid = %self.id, ns = self.ns(), ?event, "no handler for event, dropping it");
         }
         Ok(())
@@ -1072,8 +1065,7 @@ impl<A: Adapter> Socket<A> {
         if let Some(tx) = self.ack_message.lock().unwrap().remove(&ack) {
             tx.send(Ok(data)).ok();
         } else {
-            #[cfg(feature = "tracing")]
-            tracing::debug!(sid = ?self.id, "ack not found: {ack}");
+            tracing::debug!(sid = %self.id, ack, "ack not found");
         }
         Ok(())
     }
