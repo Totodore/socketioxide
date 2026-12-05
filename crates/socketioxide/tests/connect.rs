@@ -1,3 +1,4 @@
+mod fixture;
 mod utils;
 
 use bytes::Bytes;
@@ -7,6 +8,8 @@ use socketioxide::{SendError, SocketError, SocketIo, extract::SocketRef, handler
 use socketioxide_core::{Value, packet::Packet, parser::Parse};
 use socketioxide_parser_common::CommonParser;
 use tokio::sync::mpsc;
+
+use fixture::{create_server, create_ws_connection};
 
 fn create_msg(ns: &'static str, event: &str, data: impl Serialize) -> engineioxide::Packet {
     let packet = Packet::event(ns, CommonParser.encode_value(&data, Some(event)).unwrap());
@@ -275,4 +278,62 @@ async fn duplicate_connect_packet() {
     });
     stx.try_send(create_msg("/", "test", ())).unwrap();
     timeout_rcv(&mut rx).await;
+}
+
+/// A connect middleware can watch the connection with [`Socket::closed`] and
+/// [`Socket::is_closed`] to stop as soon as the client leaves.
+///
+/// [`Socket::closed`]: socketioxide::socket::Socket::closed
+/// [`Socket::is_closed`]: socketioxide::socket::Socket::is_closed
+#[tokio::test]
+async fn closed_in_middleware() {
+    let (svc, io) = create_server().await;
+    let (tx, mut rx) = mpsc::channel::<bool>(2);
+
+    let middleware = async move |s: SocketRef| {
+        tx.try_send(s.is_closed()).unwrap();
+        s.closed().await;
+        tx.try_send(s.is_closed()).unwrap();
+        Err::<(), _>("client gone")
+    };
+    io.ns("/", { async || () }.with(middleware));
+
+    let ws = create_ws_connection(&svc).await;
+    assert!(!timeout_rcv(&mut rx).await);
+    // The middleware is still waiting for the connection to be closed.
+    assert_err!(timeout_rcv_opt(&mut rx).await);
+
+    drop(ws);
+    let closed = tokio::time::timeout(std::time::Duration::from_millis(200), rx.recv()).await;
+    assert!(closed.expect("timeout: `closed` did not resolve").unwrap());
+}
+
+/// [`Socket::closed`] follows the connection and not the namespace:
+/// a namespace disconnection does not resolve it.
+///
+/// [`Socket::closed`]: socketioxide::socket::Socket::closed
+#[tokio::test]
+async fn closed_follows_the_connection() {
+    let (svc, io) = create_server().await;
+    let (tx, mut rx) = mpsc::channel::<SocketRef>(1);
+
+    io.ns("/", async move |s: SocketRef| tx.try_send(s).unwrap());
+
+    let ws = create_ws_connection(&svc).await;
+    let s = timeout_rcv(&mut rx).await;
+    assert!(s.connected());
+    assert!(!s.is_closed());
+
+    // The socket leaves the namespace but the client keeps the connection open.
+    s.clone().disconnect().unwrap();
+    assert!(!s.connected());
+    let closed = tokio::time::timeout(std::time::Duration::from_millis(50), s.closed()).await;
+    assert_err!(closed);
+    assert!(!s.is_closed());
+
+    drop(ws);
+    tokio::time::timeout(std::time::Duration::from_millis(200), s.closed())
+        .await
+        .expect("timeout: `closed` did not resolve");
+    assert!(s.is_closed());
 }
