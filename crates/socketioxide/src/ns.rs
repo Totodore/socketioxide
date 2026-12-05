@@ -137,8 +137,7 @@ impl<A: Adapter> Namespace<A> {
         auth: Option<Value>,
     ) -> Result<(), ConnectFail> {
         let Some(_guard) = ConnectingGuard::new(&self, sid) else {
-            #[cfg(feature = "tracing")]
-            tracing::debug!(%sid, ?self.path, "ignoring duplicate connect packet");
+            tracing::debug!(%sid, ns = %self.path, "ignoring duplicate connect packet");
             return Err(ConnectFail);
         };
 
@@ -146,8 +145,7 @@ impl<A: Adapter> Namespace<A> {
             Socket::new(sid, self.clone(), esocket.clone(), self.parser).into();
 
         if let Err(e) = self.handler.call_middleware(socket.clone(), &auth).await {
-            #[cfg(feature = "tracing")]
-            tracing::trace!(ns = self.path.as_str(), %sid, "emitting connect_error packet");
+            tracing::trace!(%sid, ns = %self.path, "emitting connect_error packet");
 
             // user middleware code might have made the socket join some
             // room in the local/remote adapter. The socket never enters `self.sockets`,
@@ -155,9 +153,14 @@ impl<A: Adapter> Namespace<A> {
             socket.cancel_connect();
 
             let data = e.to_string();
-            if let Err(_e) = socket.send(Packet::connect_error(self.path.clone(), data)) {
-                #[cfg(feature = "tracing")]
-                tracing::debug!(%sid, "error sending connect_error packet: {_e}, closing conn");
+            if let Err(e) = socket.send(Packet::connect_error(self.path.clone(), data)) {
+                tracing::debug!(
+                    %sid,
+                    ns = %self.path,
+                    %e,
+                    "error sending connect_error packet,
+                    closing conn"
+                );
 
                 esocket.close(engineioxide::DisconnectReason::TransportError);
             }
@@ -165,14 +168,12 @@ impl<A: Adapter> Namespace<A> {
         }
 
         self.sockets.write().unwrap().insert(sid, socket.clone());
-        #[cfg(feature = "tracing")]
-        tracing::trace!(%sid, ?self.path, "socket added to namespace");
+        tracing::trace!(%sid, ns = %self.path, "socket added to namespace");
 
         // The socket is in the namespace: it can be closed at any time from now on.
         // It is connected, and its handlers are called, only if its connect packet is sent.
-        if let Err(_e) = socket.connect() {
-            #[cfg(feature = "tracing")]
-            tracing::debug!(%sid, "error sending connect packet: {_e}");
+        if let Err(e) = socket.connect() {
+            tracing::debug!(%sid, ns = %self.path, %e, "error sending connect packet");
 
             socket.cancel_connect();
             esocket.close(engineioxide::DisconnectReason::TransportError);
@@ -190,8 +191,7 @@ impl<A: Adapter> Namespace<A> {
 
     /// Removes a socket from a namespace
     pub fn remove_socket(&self, sid: Sid) {
-        #[cfg(feature = "tracing")]
-        tracing::trace!(?sid, ?self.path, "removing socket from namespace");
+        tracing::trace!(%sid, ns = %self.path, "removing socket from namespace");
 
         // The socket is removed from the namespace before its rooms: the operators only change
         // the rooms of the sockets of the namespace, so nothing is added once they are removed.
@@ -235,8 +235,7 @@ impl<A: Adapter> Namespace<A> {
         use futures_util::future;
         let sockets = self.sockets.read().unwrap().clone();
 
-        #[cfg(feature = "tracing")]
-        tracing::debug!(?self.path, "closing {} sockets in namespace", sockets.len());
+        tracing::debug!(ns = %self.path, count = sockets.len(), "closing sockets in namespace");
 
         // The sockets are disconnected here: once the namespace is removed from the client,
         // they cannot be found anymore when their connection is closed.
@@ -246,13 +245,10 @@ impl<A: Adapter> Namespace<A> {
         if reason == DisconnectReason::ClosingServer {
             future::join_all(sockets.values().map(|s| s.closing_server())).await;
         }
-        #[cfg(feature = "tracing")]
-        tracing::debug!(?self.path, "all sockets in namespace closed");
+        tracing::debug!(ns = %self.path, "all sockets in namespace closed");
 
-        let _err = self.adapter.close().await;
-        #[cfg(feature = "tracing")]
-        if let Err(err) = _err {
-            tracing::debug!(?err, ?self.path, "could not close adapter");
+        if let Err(err) = self.adapter.close().await {
+            tracing::debug!(ns = %self.path, ?err, "could not close adapter");
         }
     }
 }
@@ -468,11 +464,9 @@ impl<A: Adapter> std::fmt::Debug for Namespace<A> {
     }
 }
 
-#[cfg(feature = "tracing")]
 impl<A: Adapter> Drop for Namespace<A> {
     fn drop(&mut self) {
-        #[cfg(feature = "tracing")]
-        tracing::debug!("dropping namespace {}", self.path);
+        tracing::debug!(ns = %self.path, "dropping namespace");
     }
 }
 

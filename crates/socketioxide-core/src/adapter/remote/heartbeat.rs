@@ -114,7 +114,7 @@ pub trait HeartbeatSender: Send + Sync + 'static {
         req_type: RequestTypeIn,
         origin: Uid,
     ) {
-        tracing::debug!(?req_type, "{:?} received", req_type);
+        tracing::debug!(?req_type, "heartbeat received");
         if tracker.on_heartbeat(origin) && matches!(req_type, RequestTypeIn::InitHeartbeat) {
             tracing::debug!(
                 ?origin,
@@ -124,10 +124,7 @@ pub trait HeartbeatSender: Send + Sync + 'static {
             let this = self.clone();
             tokio::spawn(async move {
                 if let Err(err) = this.emit_heartbeat(Some(origin)).await {
-                    tracing::warn!(
-                        "could not re-emit heartbeat after new node detection: {:?}",
-                        err
-                    );
+                    tracing::warn!(?err, "could not re-emit heartbeat after new node detection");
                 }
             });
         }

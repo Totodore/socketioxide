@@ -618,21 +618,21 @@ impl<E: SocketEmitter, R: Driver> CustomRedisAdapter<E, R> {
                 if let Err(e) = self.recv_item(item) {
                     let ns = self.local.path();
                     let uid = self.uid;
-                    tracing::warn!(?uid, ?ns, "request handler error: {e}");
+                    tracing::warn!(?uid, ?ns, %e, "request handler error");
                 }
             } else if chan == response_chan {
                 let req_id = read_req_id(&item);
-                tracing::trace!(?req_id, ?chan, ?response_chan, "extracted sid");
+                tracing::trace!(?req_id, ?chan, ?response_chan, "extracted request id");
                 let handlers = self.responses.lock().unwrap();
                 if let Some(tx) = req_id.and_then(|id| handlers.get(&id)) {
                     if let Err(e) = tx.try_send(item) {
-                        tracing::warn!("error sending response to handler: {e}");
+                        tracing::warn!(%e, "error sending response to handler");
                     }
                 } else {
                     tracing::warn!(?req_id, "could not find req handler");
                 }
             } else {
-                tracing::warn!("unexpected message/channel: {chan}");
+                tracing::warn!(%chan, "unexpected message/channel");
             }
         }
     }
@@ -647,7 +647,7 @@ impl<E: SocketEmitter, R: Driver> CustomRedisAdapter<E, R> {
     /// Little wrapper to map the error type.
     #[inline]
     async fn subscribe(&self, pat: String) -> Result<MessageStream<ChanItem>, InitError<R>> {
-        tracing::trace!(?pat, "subscribing to");
+        tracing::trace!(?pat, "subscribing to channel");
         self.driver
             .subscribe(pat, self.config.stream_buffer)
             .await
@@ -708,7 +708,7 @@ impl<E: SocketEmitter, R: Driver> RemoteOperations<E> for CustomRedisAdapter<E, 
             let data = match rmp_serde::from_slice::<(Sid, Response<D>)>(&item) {
                 Ok((_, data)) => Some(data),
                 Err(e) => {
-                    tracing::warn!("error decoding response: {e}");
+                    tracing::warn!(%e, "error decoding response");
                     None
                 }
             };
@@ -739,7 +739,7 @@ impl<E: SocketEmitter, R: Driver> RemoteRequestHandler<E> for CustomRedisAdapter
         res: Response<D>,
     ) -> impl Future<Output = Result<(), Error<R>>> + Send + 'static {
         let chan = self.get_res_chan(req_origin);
-        tracing::trace!(?res, "sending response to {}", &chan);
+        tracing::trace!(%chan, ?res, "sending response");
         // We send the req_id separated from the response object.
         // This allows to partially decode the response and route by the req_id
         // before fully deserializing it.

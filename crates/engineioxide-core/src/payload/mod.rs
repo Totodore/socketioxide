@@ -29,7 +29,6 @@ pub fn decoder(
     #[allow(unused)] protocol: ProtocolVersion,
     max_payload: u64,
 ) -> impl Stream<Item = Result<Packet, PacketParseError>> {
-    #[cfg(feature = "tracing")]
     tracing::debug!(?content_type, %protocol, "decoding payload");
 
     #[cfg(feature = "v3")]

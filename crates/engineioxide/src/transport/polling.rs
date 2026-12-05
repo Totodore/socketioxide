@@ -93,8 +93,7 @@ where
     }
 
     if socket.is_upgrading() {
-        #[cfg(feature = "tracing")]
-        tracing::debug!(?sid, "socket is upgrading, sending NOOP packet");
+        tracing::debug!(%sid, "socket is upgrading, sending noop packet");
 
         let data = payload::packet_encoder(Packet::Noop, socket.protocol, socket.supports_binary);
 
@@ -112,7 +111,6 @@ where
         }
     };
 
-    #[cfg(feature = "tracing")]
     tracing::debug!(%sid, %protocol, supports_binary = socket.supports_binary, "polling request");
 
     let max_payload = engine.config.max_payload;
@@ -141,7 +139,6 @@ where
         peeked,
     }) = payload
     else {
-        #[cfg(feature = "tracing")]
         tracing::debug!(%sid, "session closed while polling, returning empty payload");
         return Ok(http_response(StatusCode::OK, "", false));
     };
@@ -150,8 +147,13 @@ where
     // on the next polling request
     rx.peeked_packet = peeked;
 
-    #[cfg(feature = "tracing")]
-    tracing::trace!(%sid, %protocol, supports_binary = socket.supports_binary, "sending data: {:?}", data);
+    tracing::trace!(
+        %sid,
+        %protocol,
+        supports_binary = socket.supports_binary,
+        ?data,
+        "sending data"
+    );
 
     Ok(http_response(StatusCode::OK, data, has_binary))
 }
@@ -185,7 +187,6 @@ where
     while let Some(packet) = packets.next().await {
         match packet {
             Ok(Packet::Close) => {
-                #[cfg(feature = "tracing")]
                 tracing::debug!(%sid, "received close packet, closing session");
                 socket.send(Packet::Noop).ok(); // if the send fails, let's forcefully close the socket
                 engine.close_session(sid, DisconnectReason::TransportClose);
@@ -205,13 +206,11 @@ where
                 Ok(())
             }
             Ok(p) => {
-                #[cfg(feature = "tracing")]
-                tracing::debug!(%sid, "invalid packet received: {:?}", &p);
+                tracing::debug!(%sid, packet = ?p, "invalid packet received");
                 Err(Error::BadPacket(p))
             }
             Err(e) => {
-                #[cfg(feature = "tracing")]
-                tracing::debug!(%sid, "could not parse packet: {e}");
+                tracing::debug!(%sid, %e, "could not parse packet");
                 engine.close_session(sid, DisconnectReason::PacketParsingError);
                 return Err(e.into());
             }

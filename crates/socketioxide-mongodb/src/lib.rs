@@ -529,17 +529,14 @@ impl<E: SocketEmitter, D: Driver> CustomMongoDbAdapter<E, D> {
                 }) if target.is_none_or(|id| id == self.uid) => {
                     tracing::debug!(?target, "request header");
                     if let Err(e) = self.recv_item(data) {
-                        tracing::warn!("error receiving request from driver: {e}");
+                        tracing::warn!(%e, "error receiving request from driver");
                     }
                 }
                 Ok(Item {
                     header: ItemHeader::Req { target, .. },
                     ..
                 }) => {
-                    tracing::debug!(
-                        ?target,
-                        "receiving request which is not for us, skipping..."
-                    );
+                    tracing::debug!(?target, "receiving request which is not for us, skipping");
                 }
                 Ok(
                     item @ Item {
@@ -551,14 +548,14 @@ impl<E: SocketEmitter, D: Driver> CustomMongoDbAdapter<E, D> {
                     let handlers = self.responses.lock().unwrap();
                     if let Some(tx) = handlers.get(&request) {
                         if let Err(e) = tx.try_send(item) {
-                            tracing::warn!("error sending response to handler: {e}");
+                            tracing::warn!(%e, "error sending response to handler");
                         }
                     } else {
                         tracing::warn!(?request, ?handlers, "could not find req handler");
                     }
                 }
                 Err(e) => {
-                    tracing::warn!("error receiving event from driver: {e}");
+                    tracing::warn!(%e, "error receiving event from driver");
                 }
             }
         }
@@ -622,7 +619,7 @@ impl<E: SocketEmitter, D: Driver> RemoteOperations<E> for CustomMongoDbAdapter<E
             let data = match rmp_serde::from_slice::<Response<T>>(&data) {
                 Ok(data) => Some(data),
                 Err(e) => {
-                    tracing::warn!(header = ?header, "error decoding response: {e}");
+                    tracing::warn!(?header, %e, "error decoding response");
                     None
                 }
             };
@@ -670,7 +667,7 @@ impl<E: SocketEmitter, D: Driver> RemoteRequestHandler<E> for CustomMongoDbAdapt
         req_origin: Uid,
         res: Response<T>,
     ) -> impl Future<Output = Result<(), Error<D>>> + Send + 'static {
-        tracing::trace!(?res, "sending response for {req_id} req to {req_origin}");
+        tracing::trace!(%req_id, %req_origin, ?res, "sending response");
         let driver = self.driver.clone();
         let head = ItemHeader::Res {
             request: req_id,

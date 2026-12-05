@@ -22,6 +22,7 @@ use tokio_tungstenite::{
     },
 };
 use tokio_util::future::FutureExt as _;
+use tracing::field;
 
 use engineioxide_core::{Packet, ProtocolVersion, Sid, Str, TransportType};
 
@@ -74,9 +75,8 @@ pub fn new_req<R: Send + 'static, B, H: EngineIoHandler>(
                 let conn = hyper_util::rt::TokioIo::new(conn);
                 on_init(engine, conn, protocol, sid, parts).await.ok();
             }
-            Err(_e) => {
-                #[cfg(feature = "tracing")]
-                tracing::debug!("ws upgrade error: {}", _e);
+            Err(e) => {
+                tracing::debug!(sid = sid.map(field::display), %e, "ws upgrade error");
             }
         }
     });
@@ -89,9 +89,11 @@ pub fn new_req<R: Send + 'static, B, H: EngineIoHandler>(
 /// Sends an open packet if it is not an upgrade from a polling request
 ///
 /// Read packets from the websocket and handle them, it will block until the connection is closed
-#[cfg_attr(
-    feature = "tracing",
-    tracing::instrument(level = "trace", name = "init_websocket", skip(engine, conn, req_data))
+#[tracing::instrument(
+    level = "trace",
+    name = "init_websocket",
+    skip(engine, conn, req_data, sid),
+    fields(sid = sid.map(field::display))
 )]
 pub async fn on_init<H: EngineIoHandler, S>(
     engine: Arc<EngineIo<H>>,
@@ -106,14 +108,12 @@ where
     let res = serve_ws_conn(engine, conn, protocol, sid, req_data).await;
     match &res {
         Ok(()) => {
-            #[cfg(feature = "tracing")]
-            tracing::debug!(?sid, "ws closed")
+            tracing::debug!(sid = sid.map(field::display), "ws closed")
         }
         // Only the websocket is closed here: if it was a failed upgrade,
         // the polling transport of the session is still valid.
-        Err(_e) => {
-            #[cfg(feature = "tracing")]
-            tracing::debug!(?sid, "ws closed with error: {_e}");
+        Err(e) => {
+            tracing::debug!(sid = sid.map(field::display), %e, "ws closed with error");
         }
     }
     res
@@ -150,14 +150,12 @@ where
                 {
                     Some(Ok(res)) => res?,
                     Some(Err(_)) => {
-                        #[cfg(feature = "tracing")]
-                        tracing::debug!(?sid, "ws upgrade timed out, closing session");
+                        tracing::debug!(%sid, "ws upgrade timed out, closing session");
                         engine.close_session(socket.id, DisconnectReason::TransportError);
                         return Err(Error::Upgrade);
                     }
                     None => {
-                        #[cfg(feature = "tracing")]
-                        tracing::debug!(?sid, "socket is being closed");
+                        tracing::debug!(%sid, "socket is being closed");
                         return Err(Error::Upgrade);
                     }
                 }
@@ -167,8 +165,7 @@ where
     } else {
         let socket = engine.create_session(protocol, TransportType::Websocket, req_data, false);
 
-        #[cfg(feature = "tracing")]
-        tracing::debug!("new websocket connection");
+        tracing::debug!(sid = %socket.id, "new websocket connection");
 
         let mut ws = ws_init().await;
         init_handshake(socket.id, &mut ws, &engine.config).await?;
@@ -191,17 +188,14 @@ where
             let reason =
                 Option::<DisconnectReason>::from(e).unwrap_or(DisconnectReason::TransportError);
 
-            #[cfg(feature = "tracing")]
-            tracing::debug!("error when handling packet: {:?}", e);
+            tracing::debug!(sid = %socket.id, ?e, "error when handling packet");
             engine.close_session(socket.id, reason);
         }
         Some(Ok(())) => {
-            #[cfg(feature = "tracing")]
             tracing::debug!(sid = %socket.id, "ws transport was closed");
             engine.close_session(socket.id, DisconnectReason::TransportClose);
         }
         None => {
-            #[cfg(feature = "tracing")]
             tracing::debug!(sid = %socket.id, "socket is closing");
         }
     }
@@ -221,8 +215,7 @@ where
         match msg {
             Message::Text(msg) => match Packet::parse(socket.protocol, ws_bytes_to_str(msg))? {
                 Packet::Close => {
-                    #[cfg(feature = "tracing")]
-                    tracing::debug!("[sid={}] closing session", socket.id);
+                    tracing::debug!(sid = %socket.id, "received close packet, closing session");
                     engine.close_session(socket.id, DisconnectReason::TransportClose);
                     break;
                 }
@@ -246,14 +239,12 @@ where
                 Ok(())
             }
             Message::Close(_) => {
-                #[cfg(feature = "tracing")]
-                tracing::debug!("websocket closed, closing session");
+                tracing::debug!(sid = %socket.id, "websocket closed, closing session");
                 engine.close_session(socket.id, DisconnectReason::TransportClose);
                 break;
             }
             _ => {
-                #[cfg(feature = "tracing")]
-                tracing::debug!(sid = ?socket.id, "unexpected ws message");
+                tracing::debug!(sid = %socket.id, "unexpected ws message");
                 Ok(())
             }
         }?
@@ -278,7 +269,6 @@ async fn forward_to_socket<H: EngineIoHandler, S>(
         .await;
 
     let Some(mut internal_rx) = lock else {
-        #[cfg(feature = "tracing")]
         tracing::debug!(sid = %socket.id, "session closed before starting the ws writer");
         return;
     };
@@ -289,11 +279,9 @@ async fn forward_to_socket<H: EngineIoHandler, S>(
         .await
         .is_none()
     {
-        #[cfg(feature = "tracing")]
         tracing::trace!(sid = %socket.id, "forward to ws task is being closed forcefully");
     }
 
-    #[cfg(feature = "tracing")]
     tracing::trace!(sid = %socket.id, "ws closing flush");
 
     // Same here, the client may not read anything anymore.
@@ -332,8 +320,7 @@ async fn run_forward_task<H: EngineIoHandler, S>(
             Ok(()) = volatile_rx.changed() => {
                 let val = volatile_rx.borrow_and_update().clone();
                 if let Some(packets) = val {
-                    #[cfg(feature = "tracing")]
-                    tracing::debug!(sid = %socket.id, "ws volatile flush: {} packets", packets.len());
+                    tracing::debug!(sid = %socket.id, packets = packets.len(), "ws volatile flush");
                     for item in packets {
                         emit_ws_message::<S, H>(tx, item, socket).await;
                     }
@@ -341,7 +328,6 @@ async fn run_forward_task<H: EngineIoHandler, S>(
             },
         }
 
-        #[cfg(feature = "tracing")]
         tracing::trace!(sid = %socket.id, "internal buffer is now empty, parking task and flushing ws");
         tx.flush().await.ok();
     }
@@ -377,9 +363,8 @@ async fn emit_ws_message<S, H: EngineIoHandler>(
         }
     };
 
-    if let Err(_e) = res {
-        #[cfg(feature = "tracing")]
-        tracing::debug!(sid = %socket.id, "error sending packet: {}", _e);
+    if let Err(e) = res {
+        tracing::debug!(sid = %socket.id, %e, "error sending packet");
     }
 }
 
@@ -421,10 +406,7 @@ where
 ///│                                                      │
 ///│            -----  WebSocket frames -----             │
 /// ```
-#[cfg_attr(
-    feature = "tracing",
-    tracing::instrument(level = "trace", skip(socket, ws))
-)]
+#[tracing::instrument(level = "trace", skip(socket, ws), fields(sid = %socket.id))]
 async fn upgrade_handshake<H: EngineIoHandler, S>(
     socket: &Arc<Socket<H::Data>>,
     ws: &mut WebSocketStream<S>,
@@ -432,8 +414,7 @@ async fn upgrade_handshake<H: EngineIoHandler, S>(
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    #[cfg(feature = "tracing")]
-    tracing::debug!("starting websocket connection upgrade");
+    tracing::debug!(sid = %socket.id, "starting websocket connection upgrade");
 
     // The socket is upgrading, from now on all polling
     // request will return a `Packet::Noop`
@@ -474,8 +455,7 @@ where
     };
     match Packet::parse(socket.protocol, ws_bytes_to_str(msg))? {
         Packet::PingUpgrade => {
-            #[cfg(feature = "tracing")]
-            tracing::debug!("received first ping upgrade");
+            tracing::debug!(sid = %socket.id, "received first ping upgrade");
             // Respond with a PongUpgrade packet
             ws.send(Message::Text(String::from(Packet::PongUpgrade).into()))
                 .await?;
@@ -487,20 +467,17 @@ where
     let msg = match ws.next().await {
         Some(Ok(Message::Text(d))) => d,
         Some(Ok(Message::Close(_))) => {
-            #[cfg(feature = "tracing")]
-            tracing::debug!("ws stream closed before upgrade");
+            tracing::debug!(sid = %socket.id, "ws stream closed before upgrade");
             Err(Error::Upgrade)?
         }
         _ => {
-            #[cfg(feature = "tracing")]
-            tracing::debug!("unexpected ws message before upgrade");
+            tracing::debug!(sid = %socket.id, "unexpected ws message before upgrade");
             Err(Error::Upgrade)?
         }
     };
     match Packet::parse(socket.protocol, ws_bytes_to_str(msg))? {
         Packet::Upgrade => {
-            #[cfg(feature = "tracing")]
-            tracing::debug!("ws upgraded successfully")
+            tracing::debug!(sid = %socket.id, "ws upgraded successfully")
         }
         p => Err(Error::BadPacket(p))?,
     };
