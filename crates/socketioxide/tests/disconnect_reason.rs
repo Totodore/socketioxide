@@ -7,6 +7,7 @@
 //!
 //! * Client namespace disconnect
 //! * Server namespace disconnect
+//! * Server connection close
 
 use std::time::Duration;
 
@@ -20,9 +21,9 @@ use tokio::sync::mpsc;
 mod fixture;
 
 use fixture::{create_server, send_req};
-use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::{WebSocketStream, tungstenite::Message};
 
-use crate::fixture::{create_polling_connection, create_ws_connection};
+use crate::fixture::{StreamImpl, create_polling_connection, create_ws_connection};
 
 fn attach_handler(io: &SocketIo, chan_size: usize) -> mpsc::Receiver<DisconnectReason> {
     let (tx, rx) = mpsc::channel::<DisconnectReason>(chan_size);
@@ -30,6 +31,42 @@ fn attach_handler(io: &SocketIo, chan_size: usize) -> mpsc::Receiver<DisconnectR
         s.on_disconnect(async move |r: DisconnectReason| tx.try_send(r).unwrap())
     });
     rx
+}
+
+/// Check that the disconnect handler of `count` sockets is called with the given reason.
+async fn assert_reasons(
+    rx: &mut mpsc::Receiver<DisconnectReason>,
+    count: usize,
+    reason: DisconnectReason,
+) {
+    for _ in 0..count {
+        let data = tokio::time::timeout(Duration::from_millis(100), rx.recv())
+            .await
+            .unwrap_or_else(|_| panic!("timeout waiting for DisconnectReason::{reason:?}"));
+        assert_eq!(data, Some(reason));
+    }
+}
+
+/// Read the packets sent to a websocket client until the server closes the connection.
+async fn read_until_close(stream: &mut WebSocketStream<StreamImpl>) -> Vec<String> {
+    let read = async {
+        let mut packets = Vec::new();
+        while let Some(Ok(Message::Text(packet))) = stream.next().await {
+            packets.push(packet.to_string());
+        }
+        packets
+    };
+    tokio::time::timeout(Duration::from_millis(100), read)
+        .await
+        .expect("timeout waiting for the server to close the connection")
+}
+
+/// Wait for the connection of the socket to be closed.
+async fn wait_closed(socket: &SocketRef) {
+    tokio::time::timeout(Duration::from_millis(100), socket.closed())
+        .await
+        .expect("timeout waiting for the connection to be closed");
+    assert!(socket.is_closed());
 }
 
 // Engine IO Disconnect Reason Tests
@@ -253,10 +290,113 @@ pub async fn server_ns_close() {
     assert_eq!(data, DisconnectReason::ServerNSDisconnect);
 }
 
+/// Closing the connection disconnects the client from all its namespaces first.
+#[tokio::test]
+pub async fn server_close_connection() {
+    let (svc, io) = create_server().await;
+    let (tx, mut rx) = mpsc::channel::<(&'static str, DisconnectReason)>(2);
+    for ns in ["/", "/test"] {
+        let tx = tx.clone();
+        io.ns(ns, async move |s: SocketRef| {
+            s.on_disconnect(async move |r: DisconnectReason| tx.try_send((ns, r)).unwrap())
+        });
+    }
+
+    let mut stream = create_ws_connection(&svc).await;
+    stream
+        .send(Message::Text("40/test,{}".into()))
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(10)).await;
+
+    let socket = io.sockets().into_iter().next().unwrap();
+    socket.close_connection();
+    wait_closed(&socket).await;
+
+    let mut reasons = vec![rx.recv().await.unwrap(), rx.recv().await.unwrap()];
+    reasons.sort_by_key(|(ns, _)| *ns);
+    let reason = DisconnectReason::ServerNSDisconnect;
+    assert_eq!(reasons, [("/", reason), ("/test", reason)]);
+    assert!(io.sockets().is_empty());
+    assert!(io.of("/test").unwrap().sockets().is_empty());
+
+    // The client gets a disconnect packet for each namespace, then the engine.io close packet.
+    let packets = read_until_close(&mut stream).await;
+    let mut end = packets[packets.len() - 3..].to_vec();
+    end[..2].sort();
+    assert_eq!(end, ["41", "41/test,", "1"]);
+}
+
+/// A client may keep its connection open after being disconnected from all its namespaces.
+#[tokio::test]
+pub async fn server_close_connection_after_ns_disconnect() {
+    let (svc, io) = create_server().await;
+    let mut rx = attach_handler(&io, 2);
+    let mut stream = create_ws_connection(&svc).await;
+
+    let socket = io.sockets().into_iter().next().unwrap();
+    socket.clone().disconnect().unwrap();
+    let reason = rx.recv().await.unwrap();
+    assert_eq!(reason, DisconnectReason::ServerNSDisconnect);
+
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert!(!socket.is_closed());
+
+    socket.close_connection();
+    wait_closed(&socket).await;
+    // Calling it again on a closed connection does nothing.
+    socket.close_connection();
+
+    // The socket already left its namespace: there is nothing more to notify.
+    let packets = read_until_close(&mut stream).await;
+    assert_eq!(packets[packets.len() - 2..], ["41", "1"]);
+    assert!(rx.try_recv().is_err());
+}
+
+/// Same as [`server_close_connection`] with a long-polling request in-flight.
+#[tokio::test]
+pub async fn server_close_connection_pending_poll() {
+    let (svc, io) = create_server().await;
+    let mut rx = attach_handler(&io, 1);
+    let sid = create_polling_connection(&svc).await;
+    let poll = || {
+        let params = format!("transport=polling&sid={sid}");
+        send_req(&svc, params, http::Method::GET, None)
+    };
+
+    // Flush the buffered socket.io open packet so the next poll will actually block.
+    poll().await;
+    let pending_poll = tokio::spawn({
+        let (svc, sid) = (svc.clone(), sid.clone());
+        async move {
+            let params = format!("transport=polling&sid={sid}");
+            send_req(&svc, params, http::Method::GET, None).await
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(10)).await;
+
+    let socket = io.sockets().into_iter().next().unwrap();
+    socket.close_connection();
+    wait_closed(&socket).await;
+    let reason = rx.recv().await.unwrap();
+    assert_eq!(reason, DisconnectReason::ServerNSDisconnect);
+
+    // The pending poll returns with the disconnect packet `41`: a pending poll only waits for
+    // the next packet. The first char of the payload is stripped by `send_req`.
+    let packets = tokio::time::timeout(Duration::from_millis(100), pending_poll)
+        .await
+        .expect("timeout waiting for the pending poll")
+        .unwrap();
+    assert_eq!(packets, "1");
+
+    let res = poll().await;
+    assert_eq!(res, "{\"code\":\"1\",\"message\":\"Session ID unknown\"}");
+}
+
 #[tokio::test]
 pub async fn server_ws_closing() {
     let (svc, io) = create_server().await;
-    let _rx = attach_handler(&io, 100);
+    let mut rx = attach_handler(&io, 100);
 
     let mut streams =
         futures_util::future::join_all((0..100).map(|_| create_ws_connection(&svc))).await;
@@ -279,13 +419,14 @@ pub async fn server_ws_closing() {
         assert!(matches!(packet.1.unwrap().unwrap(), Message::Close(_)));
         assert!(packet.2.is_none());
     }
+    assert_reasons(&mut rx, 100, DisconnectReason::ClosingServer).await;
 }
 
 /// Same as [`server_http_closing`] but with a long-polling request in-flight while the server closes
 #[tokio::test]
 pub async fn server_http_closing_pending_poll() {
     let (svc, io) = create_server().await;
-    let _rx = attach_handler(&io, 100);
+    let mut rx = attach_handler(&io, 100);
     let sids =
         futures_util::future::join_all((0..100).map(|_| create_polling_connection(&svc))).await;
 
@@ -332,12 +473,13 @@ pub async fn server_http_closing_pending_poll() {
     for packet in packets {
         assert_eq!(packet.unwrap(), "");
     }
+    assert_reasons(&mut rx, 100, DisconnectReason::ClosingServer).await;
 }
 
 #[tokio::test]
 pub async fn server_http_closing() {
     let (svc, io) = create_server().await;
-    let _rx = attach_handler(&io, 100);
+    let mut rx = attach_handler(&io, 100);
     let mut sids =
         futures_util::future::join_all((0..100).map(|_| create_polling_connection(&svc))).await;
     futures_util::future::join_all(sids.iter_mut().map(|s| {
@@ -368,6 +510,7 @@ pub async fn server_http_closing() {
             "{\"code\":\"1\",\"message\":\"Session ID unknown\"}"
         );
     }
+    assert_reasons(&mut rx, 100, DisconnectReason::ClosingServer).await;
 }
 
 /// The connect handler is spawned after the connection: the client can leave before the

@@ -76,6 +76,9 @@ pub enum DisconnectReason {
 
     /// The server is being closed
     ClosingServer,
+
+    /// The server forcefully closed the connection
+    ForcedServerClose,
 }
 
 impl std::fmt::Display for DisconnectReason {
@@ -90,6 +93,7 @@ impl std::fmt::Display for DisconnectReason {
             ClientNSDisconnect => "client has manually disconnected the socket from the namespace",
             ServerNSDisconnect => "socket was forcefully disconnected from the namespace",
             ClosingServer => "server is being closed",
+            ForcedServerClose => "connection was forcefully closed by the server",
         };
         f.write_str(str)
     }
@@ -105,6 +109,7 @@ impl From<EIoDisconnectReason> for DisconnectReason {
             EIoDisconnectReason::MultipleHttpPollingError => MultipleHttpPollingError,
             EIoDisconnectReason::PacketParsingError => PacketParsingError,
             EIoDisconnectReason::ClosingServer => ClosingServer,
+            EIoDisconnectReason::ForcedClose => ForcedServerClose,
         }
     }
 }
@@ -298,7 +303,7 @@ enum Lifecycle {
 }
 
 /// The [`Lifecycle`] of a socket and its disconnect handler, kept under the same lock:
-/// whatever the order of [`Socket::close`] and [`Socket::on_disconnect`],
+/// whatever the order of [`Socket::disconnect_with`] and [`Socket::on_disconnect`],
 /// the disconnect handler of a connected socket is called once.
 struct SocketState<A: Adapter> {
     lifecycle: Lifecycle,
@@ -729,7 +734,8 @@ impl<A: Adapter> Socket<A> {
     /// A socket [disconnected](Self::disconnect) from its namespace is not closed as long as the
     /// client keeps the connection open, for example to stay connected to another namespace.
     ///
-    /// See [`closed`](Self::closed) to wait for the connection to be closed.
+    /// See [`close_connection`](Self::close_connection) to close the connection and
+    /// [`closed`](Self::closed) to wait for the connection to be closed.
     pub fn is_closed(&self) -> bool {
         self.esocket.is_closed()
     }
@@ -820,6 +826,8 @@ impl<A: Adapter> Socket<A> {
     /// It will also call the disconnect handler if it is set with a [`DisconnectReason::ServerNSDisconnect`].
     ///
     /// It does nothing if the socket is not [`connected`](Self::connected) to the namespace.
+    ///
+    /// The underlying connection is kept open, see [`close_connection`](Self::close_connection) to also close it.
     pub fn disconnect(self: Arc<Self>) -> Result<(), SocketError> {
         if !self.connected() {
             return Ok(());
@@ -829,8 +837,49 @@ impl<A: Adapter> Socket<A> {
         if let Err(SocketError::InternalChannelFull) = res {
             return Err(SocketError::InternalChannelFull);
         }
-        self.close(DisconnectReason::ServerNSDisconnect);
+        self.disconnect_with(DisconnectReason::ServerNSDisconnect);
         Ok(())
+    }
+
+    /// # Disconnect the client from all its namespaces and close the underlying engine.io connection.
+    ///
+    /// Every socket of the client is [disconnected](Self::disconnect) from its namespace:
+    /// its disconnect handler is called with a [`DisconnectReason::ServerNSDisconnect`].
+    /// The connection is then closed, whether or not this socket is still
+    /// [`connected`](Self::connected) to its namespace.
+    ///
+    /// A client is expected to close the connection itself once it has left all its namespaces,
+    /// but nothing forces it to do so: a connection [disconnected](Self::disconnect) from all its
+    /// namespaces stays open as long as the client keeps it alive. Use this method to be sure that
+    /// the connection and its resources are released, for example when the access of a client is revoked.
+    ///
+    /// The connection is closed in the background, use [`closed`](Self::closed) to wait for it.
+    /// It does nothing if the connection is already closed.
+    ///
+    /// # Example
+    /// ```
+    /// # use socketioxide::{SocketIo, extract::*};
+    /// let (_, io) = SocketIo::new_svc();
+    /// io.ns("/", async |s: SocketRef| {
+    ///     s.on("logout", async |s: SocketRef| {
+    ///         s.close_connection();
+    ///         // Wait for the connection to be closed.
+    ///         s.closed().await;
+    ///     });
+    /// });
+    /// ```
+    pub fn close_connection(&self) {
+        for socket in self.get_io().get_sockets(self.id) {
+            if socket.connected() {
+                // The connection is closed anyway: the packet is sent on a best-effort basis.
+                let ns = socket.ns.path.clone();
+                socket.send(Packet::disconnect(ns)).ok();
+            }
+            socket.disconnect_with(DisconnectReason::ServerNSDisconnect);
+        }
+
+        tracing::debug!(sid = %self.id, "closing connection");
+        self.esocket.close(EIoDisconnectReason::ForcedClose);
     }
 
     /// # Get the request info made by the client to connect.
@@ -879,7 +928,7 @@ impl<A: Adapter> Socket<A> {
     /// # Close the engine.io connection if it is not already closed.
     ///
     /// Return a future that resolves when the underlying transport is closed.
-    pub(crate) async fn close_underlying_transport(&self) {
+    pub(crate) async fn closing_server(&self) {
         if !self.esocket.is_closed() {
             tracing::debug!(sid = %self.id, "closing underlying transport");
             self.esocket.close(EIoDisconnectReason::ClosingServer);
@@ -1002,7 +1051,7 @@ impl<A: Adapter> Socket<A> {
     ///
     /// Only the first call has an effect. The disconnect handler is called if the socket was
     /// connected, otherwise the connection of the created socket is cancelled.
-    pub(crate) fn close(self: Arc<Self>, reason: DisconnectReason) {
+    pub(crate) fn disconnect_with(self: Arc<Self>, reason: DisconnectReason) {
         let handler = {
             let mut state = self.state.write().unwrap();
             match state.lifecycle {
@@ -1038,7 +1087,7 @@ impl<A: Adapter> Socket<A> {
             PacketData::Event(d, ack) | PacketData::BinaryEvent(d, ack) => self.recv_event(d, ack),
             PacketData::EventAck(d, ack) | PacketData::BinaryAck(d, ack) => self.recv_ack(d, ack),
             PacketData::Disconnect => {
-                self.close(DisconnectReason::ClientNSDisconnect);
+                self.disconnect_with(DisconnectReason::ClientNSDisconnect);
                 Ok(())
             }
             _ => unreachable!(),
@@ -1266,8 +1315,12 @@ mod test {
         let socket = connected_socket();
         let mut rx = on_disconnect(&socket);
 
-        socket.clone().close(DisconnectReason::TransportClose);
-        socket.clone().close(DisconnectReason::TransportError);
+        socket
+            .clone()
+            .disconnect_with(DisconnectReason::TransportClose);
+        socket
+            .clone()
+            .disconnect_with(DisconnectReason::TransportError);
         assert!(!socket.connected());
         // A handler was already called: this one has nothing to be notified of.
         let mut late_rx = on_disconnect(&socket);
@@ -1283,7 +1336,9 @@ mod test {
     #[tokio::test]
     async fn late_disconnect_handler_is_called_once() {
         let socket = connected_socket();
-        socket.clone().close(DisconnectReason::TransportClose);
+        socket
+            .clone()
+            .disconnect_with(DisconnectReason::TransportClose);
 
         let mut rx = on_disconnect(&socket);
         let mut second_rx = on_disconnect(&socket);
@@ -1299,7 +1354,9 @@ mod test {
         let socket = created_socket();
         let mut rx = on_disconnect(&socket);
 
-        socket.clone().close(DisconnectReason::TransportClose);
+        socket
+            .clone()
+            .disconnect_with(DisconnectReason::TransportClose);
         let mut late_rx = on_disconnect(&socket);
         assert_eq!(disconnect_reason(&mut rx).await, None);
         assert_eq!(disconnect_reason(&mut late_rx).await, None);
@@ -1336,7 +1393,9 @@ mod test {
 
         assert!(ns.clone().connect(sid, esocket.clone(), None).await.is_ok());
         let first = ns.get_socket(sid).unwrap();
-        first.clone().close(DisconnectReason::ClientNSDisconnect);
+        first
+            .clone()
+            .disconnect_with(DisconnectReason::ClientNSDisconnect);
         assert!(ns.get_socket(sid).is_err());
 
         assert!(ns.clone().connect(sid, esocket, None).await.is_ok());
@@ -1347,7 +1406,9 @@ mod test {
         let reason = disconnect_reason(&mut rx).await;
         assert_eq!(reason, Some(DisconnectReason::ClientNSDisconnect));
         first.clone().disconnect().unwrap();
-        first.clone().close(DisconnectReason::TransportClose);
+        first
+            .clone()
+            .disconnect_with(DisconnectReason::TransportClose);
         tokio::task::yield_now().await;
 
         assert!(Arc::ptr_eq(&second, &ns.get_socket(sid).unwrap()));
@@ -1360,7 +1421,9 @@ mod test {
     async fn cancel_connect_on_a_closed_socket() {
         let socket = created_socket();
         socket.join("room1");
-        socket.clone().close(DisconnectReason::TransportClose);
+        socket
+            .clone()
+            .disconnect_with(DisconnectReason::TransportClose);
         assert!(matches!(socket.connect(), Err(SocketError::Closed)));
 
         socket.cancel_connect();

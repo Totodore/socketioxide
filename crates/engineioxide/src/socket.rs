@@ -95,6 +95,8 @@ pub enum DisconnectReason {
     HeartbeatTimeout,
     /// The server is being closed
     ClosingServer,
+    /// The server forcefully closed the connection
+    ForcedClose,
 }
 
 /// Convert an [`Error`] to a [`DisconnectReason`] if possible
