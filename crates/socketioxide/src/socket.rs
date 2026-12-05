@@ -658,8 +658,63 @@ impl<A: Adapter> Socket<A> {
     ///
     /// A socket is considered connected when it has been successfully handshaked with the server
     /// and that all [connect middlewares](crate::handler::connect#middlewares) have been executed.
+    ///
+    /// To know if the underlying connection is still open, see [`is_closed`](Self::is_closed).
     pub fn connected(&self) -> bool {
         matches!(self.state.read().unwrap().lifecycle, Lifecycle::Connected)
+    }
+
+    /// # Return true if the underlying engine.io connection is closed.
+    ///
+    /// When the connection is closed, no more packets can be sent to the client.
+    ///
+    /// Unlike [`connected`](Self::connected), this is about the connection and not about the
+    /// socket.io namespace. It is therefore meaningful inside a
+    /// [connect middleware](crate::handler::connect#middlewares), where the socket is
+    /// not yet connected to the namespace: it tells whether the client left while the middleware
+    /// was running.
+    ///
+    /// A socket [disconnected](Self::disconnect) from its namespace is not closed as long as the
+    /// client keeps the connection open, for example to stay connected to another namespace.
+    ///
+    /// See [`closed`](Self::closed) to wait for the connection to be closed.
+    pub fn is_closed(&self) -> bool {
+        self.esocket.is_closed()
+    }
+
+    /// # Wait for the underlying engine.io connection to be closed.
+    ///
+    /// The future resolves when the client disconnects or when the server closes the connection,
+    /// and immediately if the connection is already closed.
+    /// Inside a [connect middleware](crate::handler::connect#middlewares),
+    /// this lets slow work (an auth lookup, say) be abandoned as soon as the client leaves.
+    ///
+    /// The future returned won't be resolved if the socket is simply _disconnected_ from its namespace.
+    /// Use [`on_disconnect`](Socket::on_disconnect) for this purpose.
+    ///
+    /// # Example
+    /// ```
+    /// # use socketioxide::{SocketIo, extract::*, handler::ConnectHandler};
+    /// # use std::time::Duration;
+    /// async fn auth_lookup(token: &str) -> Result<(), &'static str> {
+    ///     // A slow call to an authentication service
+    ///     tokio::time::sleep(Duration::from_secs(5)).await;
+    ///     Ok(())
+    /// }
+    ///
+    /// async fn auth_middleware(s: SocketRef, Data(token): Data<String>) -> Result<(), &'static str> {
+    ///     tokio::select! {
+    ///         res = auth_lookup(&token) => res,
+    ///         // Stop the lookup as soon as the client is gone
+    ///         _ = s.closed() => Err("client gone"),
+    ///     }
+    /// }
+    ///
+    /// let (_, io) = SocketIo::new_svc();
+    /// io.ns("/", { async |s: SocketRef| {} }.with(auth_middleware));
+    /// ```
+    pub async fn closed(&self) {
+        self.esocket.closed().await
     }
 
     // Socket operators
