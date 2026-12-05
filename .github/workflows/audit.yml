@@ -30,7 +30,6 @@ jobs:
       matrix:
         lockfile:
           - Cargo.lock
-          - examples/Cargo.lock
           - crates/parser-common/fuzz/Cargo.lock
           - crates/parser-msgpack/fuzz/Cargo.lock
     steps:
