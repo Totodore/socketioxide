@@ -5,7 +5,7 @@ use std::{
 };
 
 use crate::{
-    ProtocolVersion, SocketError, SocketIoConfig,
+    SocketError, SocketIoConfig,
     ack::AckInnerStream,
     adapter::Adapter,
     client::SocketData,
@@ -17,7 +17,7 @@ use crate::{
 use socketioxide_core::{
     Sid, Str, Uid, Value,
     adapter::{BroadcastIter, CoreLocalAdapter, RemoteSocketData, SocketEmitter},
-    packet::{ConnectPacket, Packet, PacketData},
+    packet::{Packet, PacketData},
     parser::Parse,
 };
 
@@ -146,7 +146,7 @@ impl<A: Adapter> Namespace<A> {
 
         if let Err(e) = self.handler.call_middleware(socket.clone(), &auth).await {
             #[cfg(feature = "tracing")]
-            tracing::trace!(ns = self.path.as_str(), ?socket.id, "emitting connect_error packet");
+            tracing::trace!(ns = self.path.as_str(), %sid, "emitting connect_error packet");
 
             // user middleware code might have made the socket join some
             // room in the local/remote adapter. The socket never enters `self.sockets`,
@@ -158,31 +158,27 @@ impl<A: Adapter> Namespace<A> {
                 #[cfg(feature = "tracing")]
                 tracing::debug!(%sid, "error sending connect_error packet: {_e}, closing conn");
 
-                esocket.close(engineioxide::DisconnectReason::PacketParsingError);
+                esocket.close(engineioxide::DisconnectReason::TransportError);
             }
             return Err(ConnectFail);
         }
 
         self.sockets.write().unwrap().insert(sid, socket.clone());
         #[cfg(feature = "tracing")]
-        tracing::trace!(?socket.id, ?self.path, "socket added to namespace");
+        tracing::trace!(%sid, ?self.path, "socket added to namespace");
 
-        let protocol = esocket.protocol.into();
-        let payload = ConnectPacket { sid: socket.id };
-        let payload = match protocol {
-            ProtocolVersion::V5 => Some(self.parser.encode_default(&payload).unwrap()),
-            ProtocolVersion::V4 => None,
-        };
-        if let Err(_e) = socket.send(Packet::connect(self.path.clone(), payload)) {
+        // The socket is in the namespace: it can be closed at any time from now on.
+        // It is connected, and its handlers are called, only if its connect packet is sent.
+        if let Err(_e) = socket.connect() {
             #[cfg(feature = "tracing")]
-            tracing::debug!(%sid, "error sending connect packet: {_e}, closing conn");
+            tracing::debug!(%sid, "error sending connect packet: {_e}");
 
             self.remove_socket(sid);
             esocket.close(engineioxide::DisconnectReason::TransportError);
+
             return Err(ConnectFail);
         }
 
-        socket.set_connected(true);
         self.handler.call(socket, auth);
 
         Ok(())
@@ -634,5 +630,80 @@ mod tests {
         );
         assert!(ns.clone().connect(sid, esocket, None).await.is_ok());
         assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    /// A socket whose connect packet cannot be sent never connected to the namespace:
+    /// neither its connect handler nor its disconnect handler are called.
+    #[tokio::test]
+    async fn failed_connect_packet_calls_no_handler() {
+        let sid = Sid::new();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let closed = Arc::new(AtomicUsize::new(0));
+        let ns = Namespace::<LocalAdapter>::new(
+            Str::from("/"),
+            {
+                let calls = calls.clone();
+                async move || {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                }
+            }
+            .with({
+                let calls = calls.clone();
+                async move |s: SocketRef| {
+                    s.on_disconnect(async move || {
+                        calls.fetch_add(1, Ordering::SeqCst);
+                    });
+                    Ok::<_, std::io::Error>(())
+                }
+            }),
+            &(),
+            &SocketIoConfig::default(),
+        );
+        let close_fn = {
+            let closed = closed.clone();
+            move |_, reason| {
+                assert!(matches!(
+                    reason,
+                    engineioxide::DisconnectReason::TransportError
+                ));
+                closed.fetch_add(1, Ordering::SeqCst);
+            }
+        };
+        // The packets are never read: the connect packet cannot be sent once the buffer is full.
+        let (esocket, _rx) = EIoSocket::new_dummy_piped(sid, Box::new(close_fn), 1);
+        while esocket.emit("full").is_ok() {
+            tokio::task::yield_now().await;
+        }
+
+        assert!(ns.clone().connect(sid, esocket, None).await.is_err());
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        assert!(ns.get_socket(sid).is_err());
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        assert_eq!(closed.load(Ordering::SeqCst), 1);
+    }
+
+    /// A socket is not connected in its middlewares: there is nothing to disconnect.
+    #[tokio::test]
+    async fn disconnect_in_middleware_is_ignored() {
+        let sid = Sid::new();
+        let ns = Namespace::<LocalAdapter>::new(
+            Str::from("/"),
+            { async || () }.with(async |s: SocketRef| {
+                s.disconnect().unwrap();
+                Ok::<_, std::io::Error>(())
+            }),
+            &(),
+            &SocketIoConfig::default(),
+        );
+        let (esocket, mut rx) = EIoSocket::new_dummy_piped(sid, Box::new(|_, _| ()), 16);
+
+        assert!(ns.clone().connect(sid, esocket, None).await.is_ok());
+        assert!(ns.get_socket(sid).unwrap().connected());
+
+        // Only the connect packet is sent.
+        let packet = rx.recv().await.unwrap();
+        assert!(matches!(&packet, engineioxide::Packet::Message(msg) if msg.starts_with('0')));
+        tokio::task::yield_now().await;
+        assert!(rx.try_recv().is_err());
     }
 }
