@@ -308,6 +308,34 @@ struct SocketState<A: Adapter> {
 /// A Socket represents a client connected to a namespace.
 /// It is used to send and receive messages from the client, join and leave rooms, etc.
 /// The socket struct itself should not be used directly, but through a [`SocketRef`](crate::extract::SocketRef).
+///
+/// # Lifecycle
+///
+/// A socket goes through three states, always in this order:
+///
+/// * **Created**: the socket is not connected to its namespace yet. This is the state of the
+///   socket given to your [connect middlewares](crate::handler::connect#middlewares).
+///   You can make it join rooms and register its message and disconnect handlers,
+///   but you cannot send it anything: [`emit`](Self::emit) fails with [`SocketError::Closed`].
+///   If a middleware rejects the connection, the socket never gets connected
+///   and its disconnect handler is never called.
+/// * **Connected**: all the middlewares accepted the connection and the client was notified of it.
+///   This is the state of the socket given to your [connect handler](crate::handler::connect)
+///   and [message handlers](crate::handler::message). You can send and receive events.
+/// * **Disconnected**: the socket left its namespace, see [`DisconnectReason`] for the possible
+///   reasons. This is the state of the socket given to your
+///   [disconnect handler](crate::handler::disconnect). You cannot send it anything anymore,
+///   but its [`rooms`](Self::rooms) are still available until the end of the disconnect handler.
+///
+/// Handlers run in their own task and the client can leave at any time: the socket given to a
+/// connect or message handler may already be disconnected. In this case [`emit`](Self::emit)
+/// fails with [`SocketError::Closed`], and a handler registered with
+/// [`on_disconnect`](Self::on_disconnect) is called immediately.
+///
+/// A socket is never connected again: a client joining the same namespace again gets a new socket.
+///
+/// This lifecycle is about the namespace. The state of the underlying connection, which can be
+/// shared with other namespaces, is given by [`is_closed`](Self::is_closed).
 pub struct Socket<A: Adapter = LocalAdapter> {
     pub(crate) ns: Arc<Namespace<A>>,
     message_handlers: RwLock<HashMap<Cow<'static, str>, BoxedMessageHandler<A>>>,
@@ -805,7 +833,7 @@ impl<A: Adapter> Socket<A> {
         self.esocket.transport_type()
     }
 
-    /// Get the socket.io [`ProtocolVersion`](crate::ProtocolVersion) used by the client to connect with this [`Socket`].
+    /// Get the socket.io [`ProtocolVersion`] used by the client to connect with this [`Socket`].
     ///
     /// It can also be accessed as an extractor:
     /// # Example
