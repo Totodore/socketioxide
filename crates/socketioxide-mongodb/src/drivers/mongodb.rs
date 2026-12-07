@@ -70,7 +70,7 @@ pin_project_lite::pin_project! {
     }
 }
 impl Stream for EvStream {
-    type Item = Result<Item, mongodb::error::Error>;
+    type Item = Item;
 
     fn poll_next(
         self: std::pin::Pin<&mut Self>,
@@ -82,21 +82,21 @@ impl Stream for EvStream {
                 full_document: Some(doc),
                 operation_type: OperationType::Insert,
                 ..
-            })) => Poll::Ready(Some(Ok(doc))),
-            // Not an insertion: poll the next event.
+            })) => Poll::Ready(Some(doc)),
             Some(Ok(_)) => {
-                cx.waker().wake_by_ref();
+                cx.waker().wake_by_ref(); // Not an insertion: poll the next event.
                 Poll::Pending
             }
-            // The change stream is still usable, only this event is skipped. Yielding
-            // the error would make the adapter drop the stream and watch again.
             Some(Err(err)) if matches!(*err.kind, ErrorKind::BsonDeserialization(_)) => {
                 tracing::warn!(%err, "could not decode change stream event, skipping it");
                 cx.waker().wake_by_ref();
                 Poll::Pending
             }
             // The client already tried to resume the change stream: it is lost.
-            Some(Err(err)) => Poll::Ready(Some(Err(err))),
+            Some(Err(err)) => {
+                tracing::warn!(%err, "change stream lost");
+                Poll::Ready(None)
+            }
             None => Poll::Ready(None),
         }
     }

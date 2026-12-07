@@ -290,9 +290,6 @@ pin_project! {
     /// The end of a stream means that its connection is lost: `connect` is called, with
     /// an exponential [`Backoff`], until it returns a new stream. The events emitted in the
     /// meantime are lost.
-    ///
-    /// A stream whose items are results and that is also lost when it yields an error
-    /// has to be ended at its first error before being wrapped.
     pub struct ReconnectStream<S, F, Fut> {
         #[pin]
         state: ReconnectState<S, Fut>,
@@ -322,7 +319,7 @@ impl<S, F, Fut> ReconnectStream<S, F, Fut> {
 impl<S, F, Fut, E> Stream for ReconnectStream<S, F, Fut>
 where
     S: Stream,
-    F: FnMut() -> Fut,
+    F: AsyncFnMut() -> Fut,
     Fut: Future<Output = Result<S, E>>,
     E: fmt::Display,
 {

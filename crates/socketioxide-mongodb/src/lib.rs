@@ -358,9 +358,13 @@ impl<E: SocketEmitter, D: Driver> CoreAdapter<E> for CustomMongoDbAdapter<E, D> 
     }
 
     fn init(self: Arc<Self>, on_success: impl FnOnce() + Send + 'static) -> Self::InitRes {
+        let this = self.clone();
+        let resubscribe_fn = async move || this.driver.watch(this.uid, self.local.path()).await;
+
         let fut = async move {
             let stream = self.driver.watch(self.uid, self.local.path()).await?;
-            let ev_stream_task = tokio::spawn(self.clone().run_ev_stream(stream)).abort_handle();
+            let stream = ReconnectStream::new(stream, resubscribe_fn, Backoff::default());
+            let ev_stream_task = tokio::spawn(self.clone().handle_ev_stream(stream)).abort_handle();
             assert!(
                 self.ev_stream_task.set(ev_stream_task).is_ok(),
                 "Adapter::init should be called only once"
@@ -517,23 +521,6 @@ impl<E: SocketEmitter, D: Driver> CoreAdapter<E> for CustomMongoDbAdapter<E, D> 
 }
 
 impl<E: SocketEmitter, D: Driver> CustomMongoDbAdapter<E, D> {
-    /// Drive the event streams for the whole life of the adapter.
-    ///
-    /// Runs the stream until the stream is closed or yields an error.
-    /// If so apply exponential-backoff re-subscription.
-    async fn run_ev_stream(self: Arc<Self>, stream: D::EvStream) {
-        let this = self.clone();
-        let watch = move || {
-            let this = this.clone();
-            async move {
-                let stream = this.driver.watch(this.uid, this.local.path()).await?;
-                Ok::<_, D::Error>(until_error(stream))
-            }
-        };
-        let stream = ReconnectStream::new(until_error(stream), watch, Backoff::default());
-        self.handle_ev_stream(stream).await;
-    }
-
     /// Handle the events of a stream until it ends.
     async fn handle_ev_stream(self: &Arc<Self>, stream: impl Stream<Item = Item>) {
         let mut stream = pin!(stream);
@@ -708,20 +695,6 @@ fn decode_mongodb_ack<E: DeserializeOwned + fmt::Debug>(
         .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send>)
 }
 
-/// End an event stream at its first error: the stream is lost (see [`Driver::watch`]).
-fn until_error<S, E>(stream: S) -> impl Stream<Item = Item>
-where
-    S: Stream<Item = Result<Item, E>>,
-    E: fmt::Display,
-{
-    stream.scan((), |_, item| {
-        future::ready(
-            item.inspect_err(|err| tracing::warn!(%err, "error receiving event from driver"))
-                .ok(),
-        )
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use std::{
@@ -828,7 +801,7 @@ mod tests {
     struct StubDriver(Mode);
     impl Driver for StubDriver {
         type Error = std::io::Error;
-        type EvStream = futures_util::stream::Empty<Result<Item, Self::Error>>;
+        type EvStream = futures_util::stream::Empty<Item>;
 
         async fn watch(&self, _: Uid, _: &str) -> Result<Self::EvStream, Self::Error> {
             Ok(futures_util::stream::empty())
