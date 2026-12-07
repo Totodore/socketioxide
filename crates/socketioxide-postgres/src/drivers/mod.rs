@@ -34,6 +34,10 @@ pub trait Driver: Clone + Send + Sync + 'static {
     fn init(&self, table: &str) -> impl Future<Output = Result<(), Self::Error>> + Send;
 
     /// Subscribe to the given NOTIFY channels and return a stream of notifications.
+    ///
+    /// The stream must end when the subscription is lost, for instance when the connection
+    /// used to listen is closed. The driver must not subscribe again by itself behind the
+    /// same stream. The adapter implementation will automatically do it.
     fn listen(
         &self,
         channels: &[&str],
