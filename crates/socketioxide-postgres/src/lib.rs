@@ -606,7 +606,13 @@ impl<E: SocketEmitter, D: Driver> CustomPostgresAdapter<E, D> {
     ///
     /// A stream ends when the driver lost its subscription (see [`Driver::listen`]): the
     /// adapter subscribes again to its channels, otherwise the node would never receive
-    /// a request or a response again. Every notification sent in the meantime is lost.
+    /// a request or a response again.
+    ///
+    /// Every notification sent in the meantime is lost, heartbeats included: the remote nodes
+    /// might have been pruned from the [`HeartbeatTracker`]. Once subscribed again, a new
+    /// initial heartbeat is emitted so that every live node says hello again, like at boot.
+    /// Without it, the requests of this node would expect no response until the next regular
+    /// heartbeat of each remote node.
     async fn run_ev_stream(self: Arc<Self>, mut stream: D::NotificationStream) {
         let [global_chan, node_chan, response_chan] = self.channels();
         let channels = [
@@ -636,6 +642,14 @@ impl<E: SocketEmitter, D: Driver> CustomPostgresAdapter<E, D> {
                 }
             };
             tracing::info!("subscribed again to the notifications");
+
+            // Not awaited: the new stream has to be polled to receive the replies.
+            let this = self.clone();
+            tokio::spawn(async move {
+                if let Err(err) = this.emit_init_heartbeat().await {
+                    tracing::warn!(%err, "could not emit initial heartbeat after subscribing again");
+                }
+            });
         }
     }
 

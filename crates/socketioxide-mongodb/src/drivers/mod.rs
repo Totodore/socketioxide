@@ -106,7 +106,7 @@ pub trait Driver: Clone + Send + Sync + 'static {
     /// `origin != self.uid && (target == null || target == self.uid)`.
     ///
     /// The stream is lost when it yields an error or when it ends: the adapter drops it and
-    /// calls this method again until it succeeds.
+    /// calls this method again until it succeeds, and then discovers the other nodes again.
     /// The stream must therefore only yield an error when events are lost, for instance when
     /// the connection is closed. An event that cannot be decoded should be skipped.
     fn watch(
