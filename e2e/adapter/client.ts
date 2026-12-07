@@ -6,6 +6,24 @@ import { Socket } from "socket.io-client";
 assert(process.env.PORTS != null, "PORTS env var must be set");
 assert(process.env.PARSER != null, "PARSER env var must be set");
 
+// The adapter under test, e.g. `mongodb-ttl-e2e`.
+const ADAPTER = process.env.ADAPTER ?? "";
+// The adapters whose servers have a `backend_outage` event
+// to simulate an outage of their backend.
+const BACKEND_OUTAGE = ADAPTER.startsWith("mongodb");
+// The heartbeat timeout of the nodes when `BACKEND_OUTAGE` is set.
+const HB_TIMEOUT = 5000;
+
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+// The sorted ids of all the sockets seen by the node of the given socket.
+async function fetch_socket_ids(socket: Socket, timeout: number) {
+  const data: { id: string }[] = await socket
+    .timeout(timeout)
+    .emitWithAck("fetch_sockets");
+  return data.map((data) => data.id).sort();
+}
+
 describe("adapter tests", { timeout: 60000 }, () => {
   beforeEach(async (ctx) => {
     const sockets = await spawn_sockets(10);
@@ -155,6 +173,48 @@ describe("adapter tests", { timeout: 60000 }, () => {
       await sockets[0].emitWithAck("leave_room");
       const rooms: string[] = await sockets[0].emitWithAck("rooms");
       assert.deepStrictEqual(rooms.sort(), expected);
+    });
+  });
+  describe("backend outage", { skip: !BACKEND_OUTAGE }, () => {
+    it("should recover from an outage of the backend", async (ctx) => {
+      const sockets: Socket[] = (ctx as any).sockets;
+      const expected = sockets.map((s) => s.id!).sort();
+
+      // The backend is unavailable to every node for longer than
+      // the heartbeat interval: emitting heartbeats fails.
+      await sockets[0].emitWithAck("backend_outage", 2500);
+
+      // Once the backend is back, every node sees all the sockets again.
+      const deadline = Date.now() + 15000;
+      while (true) {
+        try {
+          for (const socket of sockets) {
+            const ids = await fetch_socket_ids(socket, 1000);
+            assert.deepStrictEqual(ids, expected);
+          }
+          break;
+        } catch (err) {
+          if (Date.now() > deadline) throw err;
+          await sleep(200);
+        }
+      }
+
+      // The nodes must still emit heartbeats: otherwise they consider
+      // each other dead once the heartbeat timeout elapsed.
+      await sleep(HB_TIMEOUT + 1000);
+      for (const socket of sockets) {
+        const ids = await fetch_socket_ids(socket, 10000);
+        assert.deepStrictEqual(ids, expected);
+      }
+
+      const acks = sockets.map((s) => `ack from ${s.id}`).sort();
+      for (const socket of sockets) {
+        socket.on("broadcast_with_ack", (_data, ack) => {
+          ack(`ack from ${socket.id}`);
+        });
+      }
+      const res: string[] = await sockets[0].emitWithAck("broadcast_with_ack");
+      assert.deepStrictEqual(res.sort(), acks);
     });
   });
   describe("remote sockets actions", () => {

@@ -62,6 +62,7 @@ fn run(target: &'static str) {
         .arg("e2e/adapter/client.ts")
         .env("PORTS", "3000,3001,3002")
         .env("PARSER", parser)
+        .env("ADAPTER", target)
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .spawn()

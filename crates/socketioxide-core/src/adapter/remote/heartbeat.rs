@@ -6,6 +6,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+use tokio::time::MissedTickBehavior;
+
 use super::remote_packet::{RequestOut, RequestTypeIn, RequestTypeOut};
 use crate::Uid;
 
@@ -134,26 +136,56 @@ pub trait HeartbeatSender: Send + Sync + 'static {
 /// Run the heartbeat loop, emitting a heartbeat to all nodes every `hb_interval`.
 ///
 /// The first tick is skipped as it yields immediately.
-pub async fn heartbeat_loop<S: HeartbeatSender>(
-    adapter: Arc<S>,
-    hb_interval: Duration,
-) -> Result<(), S::Error> {
+pub async fn heartbeat_loop<S: HeartbeatSender>(adapter: Arc<S>, hb_interval: Duration) {
     let mut interval = tokio::time::interval(hb_interval);
+    interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
     interval.tick().await; // first tick yields immediately
     loop {
         interval.tick().await;
-        adapter.emit_heartbeat(None).await?;
+        if let Err(err) = adapter.emit_heartbeat(None).await {
+            tracing::warn!(%err, "could not emit heartbeat");
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::{sync::Arc, time::Duration};
+    use std::{
+        sync::{Arc, Mutex},
+        time::Duration,
+    };
 
     use super::*;
 
+    /// Records the requests it sends. The first `failures` ones fail.
     struct TestSender {
         uid: Uid,
+        failures: Mutex<usize>,
+        sent: Mutex<Vec<(RequestTypeIn, Option<Uid>)>>,
+        notify: tokio::sync::Notify,
+    }
+
+    impl TestSender {
+        fn new(failures: usize) -> Arc<Self> {
+            Arc::new(Self {
+                uid: Uid::new(),
+                failures: Mutex::new(failures),
+                sent: Mutex::new(Vec::new()),
+                notify: tokio::sync::Notify::new(),
+            })
+        }
+
+        /// Wait for the next sent request.
+        async fn next_sent(&self) -> (RequestTypeIn, Option<Uid>) {
+            loop {
+                if let Some(sent) = self.sent.lock().unwrap().pop() {
+                    return sent;
+                }
+                tokio::time::timeout(Duration::from_secs(1), self.notify.notified())
+                    .await
+                    .expect("a request should be sent");
+            }
+        }
     }
 
     impl HeartbeatSender for TestSender {
@@ -165,9 +197,25 @@ mod tests {
 
         async fn send_req(
             &self,
-            _req: RequestOut<'_>,
-            _target: Option<Uid>,
+            req: RequestOut<'_>,
+            target: Option<Uid>,
         ) -> Result<(), Self::Error> {
+            let failed = {
+                let mut failures = self.failures.lock().unwrap();
+                let failed = *failures > 0;
+                *failures = failures.saturating_sub(1);
+                failed
+            };
+            if failed {
+                return Err(std::io::Error::other("backend unreachable"));
+            }
+            let req_type = match req.r#type {
+                RequestTypeOut::Heartbeat => RequestTypeIn::Heartbeat,
+                RequestTypeOut::InitHeartbeat => RequestTypeIn::InitHeartbeat,
+                _ => unreachable!("only heartbeats are sent"),
+            };
+            self.sent.lock().unwrap().push((req_type, target));
+            self.notify.notify_one();
             Ok(())
         }
     }
@@ -216,8 +264,26 @@ mod tests {
 
     #[tokio::test]
     async fn recv_heartbeat_emits_reply_for_new_node() {
-        let adapter = Arc::new(TestSender { uid: Uid::new() });
+        let adapter = TestSender::new(0);
         let tracker = HeartbeatTracker::new(Duration::from_secs(60));
-        adapter.recv_heartbeat(&tracker, RequestTypeIn::InitHeartbeat, Uid::new());
+        let origin = Uid::new();
+        adapter.recv_heartbeat(&tracker, RequestTypeIn::InitHeartbeat, origin);
+        assert!(matches!(
+            adapter.next_sent().await,
+            (RequestTypeIn::Heartbeat, Some(target)) if target == origin
+        ));
+    }
+
+    #[tokio::test]
+    async fn heartbeat_loop_survives_failed_emissions() {
+        let adapter = TestSender::new(2);
+        let task = tokio::spawn(heartbeat_loop(adapter.clone(), Duration::from_millis(10)));
+        assert!(matches!(
+            adapter.next_sent().await,
+            (RequestTypeIn::Heartbeat, None)
+        ));
+        assert_eq!(*adapter.failures.lock().unwrap(), 0);
+        assert!(!task.is_finished());
+        task.abort();
     }
 }
