@@ -136,16 +136,8 @@ pub trait HeartbeatSender: Send + Sync + 'static {
 /// Run the heartbeat loop, emitting a heartbeat to all nodes every `hb_interval`.
 ///
 /// The first tick is skipped as it yields immediately.
-///
-/// A heartbeat that could not be emitted is logged and the loop keeps running:
-/// the other nodes would otherwise consider this one dead for good after a
-/// transient failure of the backend. The loop never returns.
-pub async fn heartbeat_loop<S: HeartbeatSender>(
-    adapter: Arc<S>,
-    hb_interval: Duration,
-) -> Result<(), S::Error> {
+pub async fn heartbeat_loop<S: HeartbeatSender>(adapter: Arc<S>, hb_interval: Duration) {
     let mut interval = tokio::time::interval(hb_interval);
-    // A slow failing emission must not be followed by a burst of heartbeats.
     interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
     interval.tick().await; // first tick yields immediately
     loop {
