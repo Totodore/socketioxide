@@ -1,3 +1,11 @@
+# socketioxide-core 0.21.0
+* refactor(*breaking*): the remote adapter modules `heartbeat`, `remote_packet`, `request` and `stream` moved from
+`adapter` to `adapter::remote`. The new `adapter::remote::operations::RemoteOperations` trait provides the operations
+forwarded to the other nodes of the cluster, and `adapter::remote::InitRes` the init future shared by the remote adapters [#824](https://github.com/Totodore/socketioxide/pull/824).
+* fix: changing the rooms of a socket that left its namespace, by its id, created empty rooms that were never removed.
+A socket targeted by its id that is not in the namespace is now ignored [#840](https://github.com/Totodore/socketioxide/pull/840).
+* deps: bump `engineioxide-core` to 0.3
+
 # socketioxide-core 0.20.0
 * feat(*breaking*): add an `ack_timeout` field to `RequestOut` and `RequestIn` and a parameter to
 `RemoteRequestHandler::recv_broadcast_with_ack`, to apply the ack timeout of the caller on the remote nodes [#822](https://github.com/Totodore/socketioxide/pull/822).

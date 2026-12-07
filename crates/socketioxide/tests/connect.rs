@@ -383,3 +383,87 @@ async fn event_sent_on_connect_packet_reaches_handler() {
     ack.expect("the event sent on the connect packet was dropped")
         .unwrap();
 }
+
+/// With the protocol v5, each socket of a connection has an id of its own, sent in its connect
+/// packet, which is not the engine.io session id. The packets of the connection reach the socket
+/// of their namespace, and the end of the connection disconnects all of them.
+#[tokio::test]
+pub async fn socket_id_per_namespace() {
+    use futures_util::{SinkExt, StreamExt};
+    use socketioxide::socket::Sid;
+    use tokio_tungstenite::tungstenite::Message;
+
+    let (svc, io) = create_server().await;
+    let (event_tx, mut event_rx) = mpsc::channel::<(String, Sid)>(4);
+    let (disconnect_tx, mut disconnect_rx) = mpsc::channel::<Sid>(4);
+    for ns in ["/", "/admin"] {
+        let (event_tx, disconnect_tx) = (event_tx.clone(), disconnect_tx.clone());
+        io.ns(ns, async move |s: SocketRef| {
+            s.on("test", async move |s: SocketRef| {
+                event_tx.try_send((s.ns().to_string(), s.id)).unwrap();
+            });
+            s.on_disconnect(async move |s: SocketRef| {
+                disconnect_tx.try_send(s.id).unwrap();
+            });
+        });
+    }
+
+    // The fixture connects to "/" and does not read the packets.
+    let mut ws = create_ws_connection(&svc).await;
+    ws.send(Message::text("40/admin,{}")).await.unwrap();
+    // The next packet, answering pings.
+    async fn next_text(
+        ws: &mut (impl StreamExt<Item = TResult> + SinkExt<Message> + Unpin),
+    ) -> String {
+        loop {
+            match ws.next().await.unwrap().unwrap() {
+                Message::Text(msg) if msg.as_str() == "2" => {
+                    assert!(ws.send(Message::text("3")).await.is_ok());
+                }
+                Message::Text(msg) => return msg.to_string(),
+                msg => panic!("unexpected message: {msg:?}"),
+            }
+        }
+    }
+    type TResult = Result<Message, tokio_tungstenite::tungstenite::Error>;
+    let open = next_text(&mut ws).await;
+    let session: serde_json::Value = serde_json::from_str(&open[1..]).unwrap();
+    let session = session["sid"].as_str().unwrap().to_string();
+    let mut connected = Vec::new();
+    for _ in 0..2 {
+        let packet = next_text(&mut ws).await;
+        let (ns, payload) = match packet.strip_prefix("40/admin,") {
+            Some(payload) => ("/admin", payload),
+            None => ("/", packet.strip_prefix("40").unwrap()),
+        };
+        let payload: serde_json::Value = serde_json::from_str(payload).unwrap();
+        connected.push((ns, payload["sid"].as_str().unwrap().to_string()));
+    }
+    connected.sort();
+    let [(_, root), (_, admin)] = connected.try_into().unwrap();
+
+    assert_ne!(root, admin);
+    assert_ne!(root, session);
+    assert_ne!(admin, session);
+    let root: Sid = root.parse().unwrap();
+    let admin: Sid = admin.parse().unwrap();
+    assert!(io.get_socket(root).is_some());
+    assert!(io.of("/admin").unwrap().get_socket(admin).is_some());
+    assert!(io.get_socket(session.parse().unwrap()).is_none());
+
+    ws.send(Message::text("42/admin,[\"test\"]")).await.unwrap();
+    assert_eq!(timeout_rcv(&mut event_rx).await, ("/admin".into(), admin));
+    ws.send(Message::text("42[\"test\"]")).await.unwrap();
+    assert_eq!(timeout_rcv(&mut event_rx).await, ("/".into(), root));
+
+    // The end of the connection disconnects the sockets of both namespaces.
+    ws.send(Message::text("1")).await.unwrap();
+    let mut disconnected = [
+        timeout_rcv(&mut disconnect_rx).await,
+        timeout_rcv(&mut disconnect_rx).await,
+    ];
+    disconnected.sort();
+    let mut expected = [root, admin];
+    expected.sort();
+    assert_eq!(disconnected, expected);
+}

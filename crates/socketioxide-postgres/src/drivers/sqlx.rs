@@ -1,7 +1,10 @@
-use std::time::Duration;
+use std::{
+    pin::Pin,
+    task::{Context, Poll, ready},
+    time::Duration,
+};
 
-use futures_core::stream::BoxStream;
-use futures_util::StreamExt;
+use futures_core::{Stream, future::BoxFuture};
 use sqlx::{
     AssertSqlSafe, PgPool,
     postgres::{PgListener, PgNotification},
@@ -26,10 +29,64 @@ impl SqlxDriver {
     }
 }
 
+/// The reception of the next notification of a [`PgListener`]. The listener is
+/// moved into the future and given back with the result.
+type RecvFuture = BoxFuture<'static, (PgListener, Result<Option<PgNotification>, sqlx::Error>)>;
+
+/// The stream of notifications returned by the [`SqlxDriver`].
+///
+/// It ends when the connection of its [`PgListener`] is lost.
+pub struct NotificationStream {
+    /// The pending reception, `None` once the stream ended.
+    recv: Option<RecvFuture>,
+}
+
+impl NotificationStream {
+    fn new(listener: PgListener) -> Self {
+        Self {
+            recv: Some(Self::recv(listener)),
+        }
+    }
+
+    fn recv(mut listener: PgListener) -> RecvFuture {
+        Box::pin(async move {
+            let res = listener.try_recv().await;
+            (listener, res)
+        })
+    }
+}
+
+impl Stream for NotificationStream {
+    type Item = PgNotification;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let Some(recv) = self.recv.as_mut() else {
+            return Poll::Ready(None);
+        };
+        let (listener, res) = ready!(recv.as_mut().poll(cx));
+        match res {
+            Ok(Some(notif)) => {
+                self.recv = Some(Self::recv(listener));
+                Poll::Ready(Some(notif))
+            }
+            Ok(None) => {
+                tracing::warn!("sqlx listener connection lost, closing notification stream");
+                self.recv = None;
+                Poll::Ready(None)
+            }
+            Err(err) => {
+                tracing::warn!(%err, "sqlx listener failed, closing notification stream");
+                self.recv = None;
+                Poll::Ready(None)
+            }
+        }
+    }
+}
+
 impl Driver for SqlxDriver {
     type Error = sqlx::Error;
     type Notification = PgNotification;
-    type NotificationStream = BoxStream<'static, Self::Notification>;
+    type NotificationStream = NotificationStream;
 
     async fn init(&self, table: &str) -> Result<(), Self::Error> {
         let mut tx = self.client.begin().await?;
@@ -58,17 +115,12 @@ impl Driver for SqlxDriver {
 
     async fn listen(&self, channels: &[&str]) -> Result<Self::NotificationStream, Self::Error> {
         let mut listener = PgListener::connect_with(&self.client).await?;
+        // The listener must not reconnect by itself, reconnection is managed by the adapter.
+        listener.eager_reconnect(false);
         listener.listen_all(channels.iter().copied()).await?;
 
-        let stream = listener.into_stream();
-        let stream = stream.filter_map(async |res| {
-            res.inspect_err(
-                |err| tracing::warn!(%err, "failed to pull sqlx notification from stream"),
-            )
-            .ok()
-        });
-
-        Ok(Box::pin(stream))
+        // we cant use listener.into_stream as it applies eager reconnect no matter the config.
+        Ok(NotificationStream::new(listener))
     }
 
     async fn notify(&self, channel: &str, message: &str) -> Result<(), Self::Error> {

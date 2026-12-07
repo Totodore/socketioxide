@@ -16,6 +16,10 @@ use socketioxide::{
     extract::{AckSender, Data, SocketRef},
     socket::Sid,
 };
+
+pub mod mongodb_utils;
+pub mod postgres_utils;
+
 pub async fn handler<A: Adapter>(s: SocketRef<A>) {
     s.join(["room1", "room2", "room4", "room5"]);
     s.join(s.id);

@@ -211,9 +211,8 @@ async fn rooms_in_a_rejected_middleware() {
     assert!(rooms(&socket).is_empty());
 }
 
-/// The rooms are stored by socket id, and a client joining a namespace again on the same
-/// connection gets a new socket with the same id: the rooms of this socket must not be
-/// changed by the rejected one.
+/// A client joining a namespace again on the same connection gets a new socket, with an id of
+/// its own: the rooms of this socket must not be changed by the rejected one.
 #[tokio::test]
 async fn rejected_socket_cannot_change_the_rooms_of_its_successor() {
     let (svc, io) = create_server().await;
@@ -235,7 +234,7 @@ async fn rejected_socket_cannot_change_the_rooms_of_its_successor() {
     ws.send(Message::text("40{}")).await.unwrap();
     let successor = recv(&mut sockets).await;
     wait_for_socket(&io, successor.id, true).await;
-    assert_eq!(rejected.id, successor.id);
+    assert_ne!(rejected.id, successor.id);
 
     rejected.join("own");
     rejected.leave("origin");
@@ -260,7 +259,7 @@ async fn disconnected_socket_cannot_change_the_rooms_of_its_successor() {
 
     ws.send(Message::text("40{}")).await.unwrap();
     let successor = recv(&mut sockets).await;
-    assert_eq!(disconnected.id, successor.id);
+    assert_ne!(disconnected.id, successor.id);
 
     disconnected.join("own");
     disconnected.leave("origin");

@@ -72,8 +72,8 @@ use socketioxide_core::{
             },
             request::RemoteRequestHandler,
             stream::{
-                AckStream, ChanStream, DropStream, ResponseHandlers, insert_response_handler,
-                wait_responses,
+                AckStream, Backoff, ChanStream, DropStream, ReconnectStream, ResponseHandlers,
+                insert_response_handler, wait_responses,
             },
         },
     },
@@ -353,6 +353,8 @@ pub struct CustomPostgresAdapter<E, D: Driver> {
     heartbeat: HeartbeatTracker,
     /// A map of response handlers used to await for responses from the remote servers.
     responses: Arc<Mutex<ResponseHandlers<ResponsePayload>>>,
+    /// The channels this adapter listens to: the global, node and response ones.
+    channels: [String; 3],
 
     ev_stream_task: OnceLock<AbortHandle>,
     hb_task: OnceLock<AbortHandle>,
@@ -368,12 +370,19 @@ impl<E: SocketEmitter, D: Driver> CoreAdapter<E> for CustomPostgresAdapter<E, D>
     type InitRes = InitRes<D>;
 
     fn new(state: &Self::State, local: CoreLocalAdapter<E>) -> Self {
+        let (prefix, path, uid) = (&state.config.prefix, local.path(), local.server_id());
+        let channels = [
+            global_chan(prefix, path),
+            node_chan(prefix, path, uid),
+            response_chan(prefix, path, uid),
+        ];
         Self {
             local,
             driver: state.driver.clone(),
             config: state.config.clone(),
             heartbeat: HeartbeatTracker::new(state.config.hb_timeout),
             responses: Arc::new(Mutex::new(HashMap::new())),
+            channels,
             ev_stream_task: OnceLock::new(),
             hb_task: OnceLock::new(),
             cleanup_task: OnceLock::new(),
@@ -381,17 +390,17 @@ impl<E: SocketEmitter, D: Driver> CoreAdapter<E> for CustomPostgresAdapter<E, D>
     }
 
     fn init(self: Arc<Self>, on_success: impl FnOnce() + Send + 'static) -> Self::InitRes {
+        let this = self.clone();
+        let resubscribe_fn = move || {
+            let this = this.clone();
+            async move { this.driver.listen(&this.channels()).await }
+        };
+
         let fut = async move {
             self.driver.init(&self.config.table_name).await?;
 
-            let [global_chan, node_chan, response_chan] = self.channels();
-            let channels = [
-                global_chan.as_str(),
-                node_chan.as_str(),
-                response_chan.as_str(),
-            ];
-
-            let stream = self.driver.listen(&channels).await?;
+            let stream = self.driver.listen(&self.channels()).await?;
+            let stream = ReconnectStream::new(stream, resubscribe_fn, Backoff::default());
             let ev_stream_task = tokio::spawn(self.clone().handle_ev_stream(stream)).abort_handle();
             assert!(
                 self.ev_stream_task.set(ev_stream_task).is_ok(),
@@ -432,13 +441,10 @@ impl<E: SocketEmitter, D: Driver> CoreAdapter<E> for CustomPostgresAdapter<E, D>
             cleanup_task.abort();
         }
 
-        let [global_chan, node_chan, response_chan] = self.channels();
-        let channels = [
-            global_chan.as_str(),
-            node_chan.as_str(),
-            response_chan.as_str(),
-        ];
-        self.driver.close(&channels).await.map_err(Error::Driver)
+        self.driver
+            .close(&self.channels())
+            .await
+            .map_err(Error::Driver)
     }
 
     /// Get the number of servers by iterating over the node liveness heartbeats.
@@ -597,7 +603,7 @@ impl<E: SocketEmitter, D: Driver> CustomPostgresAdapter<E, D> {
         }
     }
 
-    /// Drive the notification stream.
+    /// Handle the notifications of a stream until it ends.
     ///
     /// Because `buffered` preserves input order, [`recv_req`](Self::recv_req) is always called
     /// in the order notifications were received on the NOTIFY channel — which is the same order
@@ -694,30 +700,17 @@ impl<E: SocketEmitter, D: Driver> CustomPostgresAdapter<E, D> {
     // We cannot constraint the length of the channel name because it is generated dynamically.
 
     /// The channels this adapter listens to.
-    fn channels(&self) -> [String; 3] {
-        let uid = self.local.server_id();
-        [
-            self.get_global_chan(),
-            self.get_node_chan(uid),
-            self.get_response_chan(uid),
-        ]
+    fn channels(&self) -> [&str; 3] {
+        self.channels.each_ref().map(String::as_str)
     }
     fn get_global_chan(&self) -> String {
-        let chan = format!("{}#{}", self.config.prefix, self.local.path());
-        hash_chan(&chan)
+        global_chan(&self.config.prefix, self.local.path())
     }
     fn get_node_chan(&self, uid: Uid) -> String {
-        let chan = format!("{}{}{}", self.config.prefix, self.local.path(), uid);
-        hash_chan(&chan)
+        node_chan(&self.config.prefix, self.local.path(), uid)
     }
     fn get_response_chan(&self, uid: Uid) -> String {
-        let chan = format!(
-            "response-{}{}{}",
-            self.config.prefix,
-            self.local.path(),
-            uid
-        );
-        hash_chan(&chan)
+        response_chan(&self.config.prefix, self.local.path(), uid)
     }
 }
 
@@ -919,6 +912,21 @@ impl<E: SocketEmitter, D: Driver> RemoteRequestHandler<E> for CustomPostgresAdap
 fn hash_chan(chan: &str) -> String {
     let hash = xxhash_rust::xxh3::xxh3_64(chan.as_bytes());
     format!("ch_{:x}", hash)
+}
+
+/// The channel of the requests sent to every node of the namespace `path`.
+fn global_chan(prefix: &str, path: &str) -> String {
+    hash_chan(&format!("{prefix}#{path}"))
+}
+
+/// The channel of the requests sent to the node `uid` of the namespace `path`.
+fn node_chan(prefix: &str, path: &str, uid: Uid) -> String {
+    hash_chan(&format!("{prefix}{path}{uid}"))
+}
+
+/// The channel of the responses sent to the node `uid` of the namespace `path`.
+fn response_chan(prefix: &str, path: &str, uid: Uid) -> String {
+    hash_chan(&format!("response-{prefix}{path}{uid}"))
 }
 
 /// The result of the init future.

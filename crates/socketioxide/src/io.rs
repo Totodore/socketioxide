@@ -860,7 +860,7 @@ impl<A: Adapter> SocketIo<A> {
 #[cfg(test)]
 mod tests {
 
-    use crate::client::SocketData;
+    use crate::client::ConnData;
 
     use super::*;
 
@@ -889,18 +889,18 @@ mod tests {
     #[tokio::test]
     async fn get_socket_by_sid() {
         use engineioxide::Socket;
-        let sid = Sid::new();
+        let conn_id = Sid::new();
         let (_, io) = SocketIo::new_svc();
         io.ns("/", async || {});
-        let socket = Socket::<SocketData<LocalAdapter>>::new_dummy(sid, Box::new(|_, _| {}));
-        socket.data.io.set(io.clone()).unwrap();
-        io.0.get_ns("/")
-            .unwrap()
-            .connect(sid, socket, None)
-            .await
-            .ok();
+        let conn = Socket::<ConnData<LocalAdapter>>::new_dummy(conn_id, Box::new(|_, _| {}));
+        conn.data.io.set(io.clone()).unwrap();
+        let ns = io.0.get_ns("/").unwrap();
+        ns.connect(conn.clone(), None).await.ok();
 
-        assert!(io.get_socket(sid).is_some());
-        assert!(io.get_socket(Sid::new()).is_none());
+        // With the protocol v5, the socket has an id of its own, not the session id.
+        let id = conn.data.sockets.get("/").unwrap().id;
+        assert_ne!(id, conn_id);
+        assert!(io.get_socket(id).is_some());
+        assert!(io.get_socket(conn_id).is_none());
     }
 }
