@@ -20,6 +20,13 @@ const LISTENER_QUEUE_SIZE: usize = 255;
 /// A [`Driver`] implementation using the [`tokio_postgres`] PostgreSQL client.
 ///
 /// It drives the client connection to extract notifications from the PostgreSQL server.
+///
+/// <div class="warning">
+///     This driver uses a single connection and never connects again to PostgreSQL.
+///     If the connection is lost, the node can no longer communicate with the other nodes
+///     until the process is restarted. Use the <code>sqlx</code> driver if you need the node
+///     to recover from an outage of PostgreSQL.
+/// </div>
 #[derive(Debug, Clone)]
 pub struct TokioPostgresDriver {
     client: Arc<Client>,
@@ -81,7 +88,16 @@ impl TokioPostgresDriver {
 
         let listeners = Arc::new(RwLock::new(Vec::new()));
         let stream = stream::poll_fn(move |cx| conn.poll_message(cx));
-        tokio::spawn(stream.forward(sink::unfold(listeners.clone(), dispatch_notifs)));
+        let sink = sink::unfold(listeners.clone(), dispatch_notifs);
+        let conn_listeners = listeners.clone();
+        tokio::spawn(async move {
+            match stream.forward(sink).await {
+                Ok(()) => tracing::debug!("postgres connection closed"),
+                Err(err) => tracing::error!(%err, "postgres connection lost"),
+            }
+            // End the notification streams: the adapters know that their subscription is lost.
+            conn_listeners.write().unwrap().clear();
+        });
 
         let driver = TokioPostgresDriver {
             client: Arc::new(client),
@@ -121,6 +137,8 @@ impl Driver for TokioPostgresDriver {
 
         {
             let mut listeners = self.listeners.write().unwrap();
+            // The adapter listens again to its channels once its stream ended.
+            remove_listeners(&mut listeners, channels);
             for channel in channels {
                 listeners.push((channel.to_string(), tx.clone()));
             }
@@ -131,7 +149,10 @@ impl Driver for TokioPostgresDriver {
             .map(|chan| format!(r#"LISTEN "{chan}";"#))
             .collect();
 
-        self.client.batch_execute(&query).await?;
+        if let Err(err) = self.client.batch_execute(&query).await {
+            remove_listeners(&mut self.listeners.write().unwrap(), channels);
+            return Err(err);
+        }
 
         Ok(ChanStream::new(rx))
     }

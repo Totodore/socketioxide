@@ -1,7 +1,7 @@
 use std::time::Duration;
 
 use futures_core::stream::BoxStream;
-use futures_util::StreamExt;
+use futures_util::stream;
 use sqlx::{
     AssertSqlSafe, PgPool,
     postgres::{PgListener, PgNotification},
@@ -58,14 +58,23 @@ impl Driver for SqlxDriver {
 
     async fn listen(&self, channels: &[&str]) -> Result<Self::NotificationStream, Self::Error> {
         let mut listener = PgListener::connect_with(&self.client).await?;
+        // The listener must not reconnect by itself: the adapter has to know
+        // that notifications were lost, it subscribes again when the stream ends.
+        listener.eager_reconnect(false);
         listener.listen_all(channels.iter().copied()).await?;
 
-        let stream = listener.into_stream();
-        let stream = stream.filter_map(async |res| {
-            res.inspect_err(
-                |err| tracing::warn!(%err, "failed to pull sqlx notification from stream"),
-            )
-            .ok()
+        let stream = stream::unfold(listener, |mut listener| async move {
+            match listener.try_recv().await {
+                Ok(Some(notif)) => Some((notif, listener)),
+                Ok(None) => {
+                    tracing::warn!("sqlx listener connection lost, closing notification stream");
+                    None
+                }
+                Err(err) => {
+                    tracing::warn!(%err, "sqlx listener failed, closing notification stream");
+                    None
+                }
+            }
         });
 
         Ok(Box::pin(stream))

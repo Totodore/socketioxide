@@ -84,7 +84,7 @@ use std::{
     collections::HashMap,
     fmt, future,
     sync::{Arc, Mutex, OnceLock},
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tokio::{sync::mpsc, task::AbortHandle};
 
@@ -92,6 +92,11 @@ use crate::{drivers::Notification, stream::AckPayload};
 
 pub mod drivers;
 mod stream;
+
+/// The delay before the first attempt to subscribe again to the notification channels.
+const RESUBSCRIBE_MIN_DELAY: Duration = Duration::from_millis(100);
+/// The maximum delay between two attempts to subscribe again to the notification channels.
+const RESUBSCRIBE_MAX_DELAY: Duration = Duration::from_secs(5);
 
 /// The configuration of the [`CustomPostgresAdapter`].
 #[derive(Debug, Clone)]
@@ -392,7 +397,7 @@ impl<E: SocketEmitter, D: Driver> CoreAdapter<E> for CustomPostgresAdapter<E, D>
             ];
 
             let stream = self.driver.listen(&channels).await?;
-            let ev_stream_task = tokio::spawn(self.clone().handle_ev_stream(stream)).abort_handle();
+            let ev_stream_task = tokio::spawn(self.clone().run_ev_stream(stream)).abort_handle();
             assert!(
                 self.ev_stream_task.set(ev_stream_task).is_ok(),
                 "Adapter::init should be called only once"
@@ -597,7 +602,44 @@ impl<E: SocketEmitter, D: Driver> CustomPostgresAdapter<E, D> {
         }
     }
 
-    /// Drive the notification stream.
+    /// Drive the notification streams for the whole life of the adapter.
+    ///
+    /// A stream ends when the driver lost its subscription (see [`Driver::listen`]): the
+    /// adapter subscribes again to its channels, otherwise the node would never receive
+    /// a request or a response again. Every notification sent in the meantime is lost.
+    async fn run_ev_stream(self: Arc<Self>, mut stream: D::NotificationStream) {
+        let [global_chan, node_chan, response_chan] = self.channels();
+        let channels = [
+            global_chan.as_str(),
+            node_chan.as_str(),
+            response_chan.as_str(),
+        ];
+
+        let mut delay = RESUBSCRIBE_MIN_DELAY;
+        loop {
+            let started_at = Instant::now();
+            self.handle_ev_stream(stream).await;
+            tracing::warn!("notification stream ended, subscribing again");
+
+            // Streams ending right after their creation must not make this loop spin.
+            if started_at.elapsed() > RESUBSCRIBE_MAX_DELAY {
+                delay = RESUBSCRIBE_MIN_DELAY;
+            }
+            stream = loop {
+                tokio::time::sleep(delay).await;
+                delay = (delay * 2).min(RESUBSCRIBE_MAX_DELAY);
+                match self.driver.listen(&channels).await {
+                    Ok(stream) => break stream,
+                    Err(err) => {
+                        tracing::warn!(%err, "could not subscribe again to the notifications");
+                    }
+                }
+            };
+            tracing::info!("subscribed again to the notifications");
+        }
+    }
+
+    /// Drive a notification stream until it ends.
     ///
     /// Because `buffered` preserves input order, [`recv_req`](Self::recv_req) is always called
     /// in the order notifications were received on the NOTIFY channel — which is the same order
@@ -612,7 +654,7 @@ impl<E: SocketEmitter, D: Driver> CustomPostgresAdapter<E, D> {
     ///
     /// Response notifications (`handle_res_notif`) are handled synchronously inside the `map`
     /// closure and produce `None` so they do not participate in the buffered pipeline.
-    async fn handle_ev_stream(self: Arc<Self>, stream: impl Stream<Item = D::Notification>) {
+    async fn handle_ev_stream(self: &Arc<Self>, stream: impl Stream<Item = D::Notification>) {
         let concurrency = std::cmp::max(self.config.ev_buffer_size, 1);
         let response_chan: Arc<str> = Arc::from(self.get_response_chan(self.local.server_id()));
         pin_mut!(stream);

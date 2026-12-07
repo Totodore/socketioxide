@@ -8,9 +8,9 @@ assert(process.env.PARSER != null, "PARSER env var must be set");
 
 // The adapter under test, e.g. `mongodb-ttl-e2e`.
 const ADAPTER = process.env.ADAPTER ?? "";
-// The adapters whose servers have a `backend_outage` event
-// to simulate an outage of their backend.
-const BACKEND_OUTAGE = ADAPTER.startsWith("mongodb");
+// The adapters whose servers have a `backend_outage` event to simulate an outage
+// of their backend. Of the PostgreSQL drivers, only sqlx is able to connect again.
+const BACKEND_OUTAGE = ADAPTER.startsWith("mongodb") || ADAPTER.startsWith("sqlx");
 // The heartbeat timeout of the nodes when `BACKEND_OUTAGE` is set.
 const HB_TIMEOUT = 5000;
 
@@ -180,8 +180,8 @@ describe("adapter tests", { timeout: 60000 }, () => {
       const sockets: Socket[] = (ctx as any).sockets;
       const expected = sockets.map((s) => s.id!).sort();
 
-      // The backend is unavailable to every node for longer than
-      // the heartbeat interval: emitting heartbeats fails.
+      // The backend is unavailable to every node for longer than the heartbeat interval:
+      // emitting heartbeats fails and, with PostgreSQL, the subscriptions are lost.
       await sockets[0].emitWithAck("backend_outage", 2500);
 
       // Once the backend is back, every node sees all the sockets again.

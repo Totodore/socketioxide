@@ -1,12 +1,15 @@
-use std::task::Poll;
+use std::task::{Poll, ready};
 
 use crate::MessageExpirationStrategy;
 
 use super::{Driver, Item};
 use futures_core::Stream;
-use mongodb::change_stream::{
-    ChangeStream,
-    event::{ChangeStreamEvent, OperationType},
+use mongodb::{
+    change_stream::{
+        ChangeStream,
+        event::{ChangeStreamEvent, OperationType},
+    },
+    error::ErrorKind,
 };
 use socketioxide_core::Uid;
 
@@ -73,15 +76,25 @@ impl Stream for EvStream {
         self: std::pin::Pin<&mut Self>,
         cx: &mut std::task::Context<'_>,
     ) -> Poll<Option<Self::Item>> {
-        match self.project().stream.poll_next(cx) {
-            Poll::Ready(Some(Ok(ChangeStreamEvent {
-                full_document: Some(doc),
-                operation_type: OperationType::Insert,
-                ..
-            }))) => Poll::Ready(Some(Ok(doc))),
-            Poll::Ready(Some(Err(err))) => Poll::Ready(Some(Err(err))),
-            Poll::Ready(None) => Poll::Ready(None),
-            _ => Poll::Pending,
+        let mut stream = self.project().stream;
+        loop {
+            match ready!(stream.as_mut().poll_next(cx)) {
+                Some(Ok(ChangeStreamEvent {
+                    full_document: Some(doc),
+                    operation_type: OperationType::Insert,
+                    ..
+                })) => return Poll::Ready(Some(Ok(doc))),
+                // Not an insertion: poll the next event.
+                Some(Ok(_)) => (),
+                // The change stream is still usable, only this event is skipped. Yielding
+                // the error would make the adapter drop the stream and watch again.
+                Some(Err(err)) if matches!(*err.kind, ErrorKind::BsonDeserialization(_)) => {
+                    tracing::warn!(%err, "could not decode change stream event, skipping it");
+                }
+                // The client already tried to resume the change stream: it is lost.
+                Some(Err(err)) => return Poll::Ready(Some(Err(err))),
+                None => return Poll::Ready(None),
+            }
         }
     }
 }

@@ -104,6 +104,11 @@ pub trait Driver: Clone + Send + Sync + 'static {
     /// It must pass events that originate from our server and if the target is set it should pass events
     /// sent for us. Here is the corresponding filter:
     /// `origin != self.uid && (target == null || target == self.uid)`.
+    ///
+    /// The stream is lost when it yields an error or when it ends: the adapter drops it and
+    /// calls this method again until it succeeds.
+    /// The stream must therefore only yield an error when events are lost, for instance when
+    /// the connection is closed. An event that cannot be decoded should be skipped.
     fn watch(
         &self,
         server_id: Uid,

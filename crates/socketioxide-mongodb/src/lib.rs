@@ -93,7 +93,7 @@ use std::{
     collections::HashMap,
     fmt, future,
     sync::{Arc, Mutex, OnceLock},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use futures_core::{Stream, future::Future};
@@ -128,6 +128,11 @@ use drivers::{Driver, Item, ItemHeader};
 /// Drivers are an abstraction over the pub/sub backend used by the adapter.
 /// You can use the provided implementation or implement your own.
 pub mod drivers;
+
+/// The delay before the first attempt to watch again the events of the collection.
+const REWATCH_MIN_DELAY: Duration = Duration::from_millis(100);
+/// The maximum delay between two attempts to watch again the events of the collection.
+const REWATCH_MAX_DELAY: Duration = Duration::from_secs(5);
 
 /// The configuration of the [`MongoDbAdapter`].
 #[derive(Debug, Clone)]
@@ -359,7 +364,7 @@ impl<E: SocketEmitter, D: Driver> CoreAdapter<E> for CustomMongoDbAdapter<E, D> 
     fn init(self: Arc<Self>, on_success: impl FnOnce() + Send + 'static) -> Self::InitRes {
         let fut = async move {
             let stream = self.driver.watch(self.uid, self.local.path()).await?;
-            let ev_stream_task = tokio::spawn(self.clone().handle_ev_stream(stream)).abort_handle();
+            let ev_stream_task = tokio::spawn(self.clone().run_ev_stream(stream)).abort_handle();
             assert!(
                 self.ev_stream_task.set(ev_stream_task).is_ok(),
                 "Adapter::init should be called only once"
@@ -516,8 +521,37 @@ impl<E: SocketEmitter, D: Driver> CoreAdapter<E> for CustomMongoDbAdapter<E, D> 
 }
 
 impl<E: SocketEmitter, D: Driver> CustomMongoDbAdapter<E, D> {
+    /// Drive the event streams for the whole life of the adapter.
+    ///
+    /// A stream is lost when it yields an error or when it ends (see [`Driver::watch`]): the
+    /// adapter watches the events again, otherwise the node would never receive a request
+    /// or a response again. Every event emitted in the meantime is lost.
+    async fn run_ev_stream(self: Arc<Self>, mut stream: D::EvStream) {
+        let mut delay = REWATCH_MIN_DELAY;
+        loop {
+            let started_at = Instant::now();
+            self.handle_ev_stream(stream).await;
+            tracing::warn!("event stream lost, watching again");
+
+            // Streams lost right after their creation must not make this loop spin.
+            if started_at.elapsed() > REWATCH_MAX_DELAY {
+                delay = REWATCH_MIN_DELAY;
+            }
+            stream = loop {
+                tokio::time::sleep(delay).await;
+                delay = (delay * 2).min(REWATCH_MAX_DELAY);
+                match self.driver.watch(self.uid, self.local.path()).await {
+                    Ok(stream) => break stream,
+                    Err(err) => tracing::warn!(%err, "could not watch again the events"),
+                }
+            };
+            tracing::info!("watching again the events");
+        }
+    }
+
+    /// Drive an event stream until it is lost: it yielded an error or it ended.
     async fn handle_ev_stream(
-        self: Arc<Self>,
+        self: &Arc<Self>,
         mut stream: impl Stream<Item = Result<Item, D::Error>> + Unpin,
     ) {
         while let Some(item) = stream.next().await {
@@ -556,6 +590,7 @@ impl<E: SocketEmitter, D: Driver> CustomMongoDbAdapter<E, D> {
                 }
                 Err(e) => {
                     tracing::warn!(%e, "error receiving event from driver");
+                    return;
                 }
             }
         }
