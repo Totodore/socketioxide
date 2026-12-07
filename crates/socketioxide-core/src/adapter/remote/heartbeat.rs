@@ -30,8 +30,7 @@ impl HeartbeatTracker {
 
     /// Record a heartbeat received from `origin`.
     ///
-    /// Returns `true` if the node is new and an [`RequestTypeIn::InitHeartbeat`]
-    /// reply is due, `false` if the node was already known.
+    /// Returns `true` if the node is new, `false` if the node was already known.
     pub fn on_heartbeat(&self, origin: Uid) -> bool {
         let mut nodes_liveness = self.nodes_liveness.lock().unwrap();
         for (id, liveness) in nodes_liveness.iter_mut() {
@@ -109,7 +108,11 @@ pub trait HeartbeatSender: Send + Sync + 'static {
     /// Receive a heartbeat from a remote node.
     ///
     /// It might be an [`RequestTypeIn::InitHeartbeat`] packet, in which case a
-    /// heartbeat is re-emitted to the new node so it discovers the current one.
+    /// heartbeat is re-emitted to the origin node so it discovers the current one.
+    ///
+    /// The reply is sent even if the origin node is already known: a node that
+    /// lost the messages of the cluster for a while emits a new
+    /// [`RequestTypeIn::InitHeartbeat`] to discover the live nodes again.
     fn recv_heartbeat(
         self: &Arc<Self>,
         tracker: &HeartbeatTracker,
@@ -117,10 +120,11 @@ pub trait HeartbeatSender: Send + Sync + 'static {
         origin: Uid,
     ) {
         tracing::debug!(?req_type, "heartbeat received");
-        if tracker.on_heartbeat(origin) && matches!(req_type, RequestTypeIn::InitHeartbeat) {
+        tracker.on_heartbeat(origin);
+        if matches!(req_type, RequestTypeIn::InitHeartbeat) {
             tracing::debug!(
                 ?origin,
-                "initial heartbeat detected, saying hello to the new node"
+                "initial heartbeat detected, saying hello to the node"
             );
 
             let this = self.clone();
@@ -280,6 +284,31 @@ mod tests {
             adapter.next_sent().await,
             (RequestTypeIn::Heartbeat, Some(target)) if target == origin
         ));
+    }
+
+    /// A node that was already known emits a new initial heartbeat when it lost
+    /// the messages of the cluster for a while: it must get a reply too.
+    #[tokio::test]
+    async fn recv_heartbeat_emits_reply_for_known_node() {
+        let adapter = TestSender::new(0);
+        let tracker = HeartbeatTracker::new(Duration::from_secs(60));
+        let origin = Uid::new();
+        assert!(tracker.on_heartbeat(origin));
+        adapter.recv_heartbeat(&tracker, RequestTypeIn::InitHeartbeat, origin);
+        assert!(matches!(
+            adapter.next_sent().await,
+            (RequestTypeIn::Heartbeat, Some(target)) if target == origin
+        ));
+    }
+
+    #[tokio::test]
+    async fn recv_heartbeat_does_not_reply_to_regular_heartbeat() {
+        let adapter = TestSender::new(0);
+        let tracker = HeartbeatTracker::new(Duration::from_secs(60));
+        adapter.recv_heartbeat(&tracker, RequestTypeIn::Heartbeat, Uid::new());
+        tokio::task::yield_now().await;
+        assert!(adapter.sent.lock().unwrap().is_empty());
+        assert_eq!(tracker.server_count(), 2);
     }
 
     #[tokio::test]

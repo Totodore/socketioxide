@@ -39,7 +39,7 @@ pub trait Driver: Clone + Send + Sync + 'static {
     /// used to listen is closed. The driver must not subscribe again by itself behind the
     /// same stream: the notifications sent in the meantime are lost and the adapter has to
     /// know it. When the stream ends, the adapter calls this method again with the same
-    /// channels until it succeeds.
+    /// channels until it succeeds, and then discovers the other nodes again.
     fn listen(
         &self,
         channels: &[&str],
