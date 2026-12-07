@@ -26,7 +26,7 @@ use crate::{
     AckError, ProtocolVersion, SendError, SocketError, SocketIo,
     ack::{AckInnerStream, AckResult, AckStream},
     adapter::{Adapter, LocalAdapter},
-    client::SocketData,
+    client::ConnData,
     errors::Error,
     handler::{
         BoxedDisconnectHandler, BoxedMessageHandler, DisconnectHandler, MakeErasedHandler,
@@ -352,11 +352,7 @@ pub struct Socket<A: Adapter = LocalAdapter> {
     ack_sweep_at: AtomicUsize,
     ack_counter: AtomicI64,
     pub(crate) parser: Parser,
-    /// The socket id.
-    ///
-    /// With the protocol v5, it is generated for each socket: the sockets of a connection
-    /// have an id of their own in each namespace, which is not the engine.io session id.
-    /// With the protocol v4, it is the engine.io session id.
+    /// The socket id
     pub id: Sid,
 
     /// A type map of protocol extensions.
@@ -366,19 +362,19 @@ pub struct Socket<A: Adapter = LocalAdapter> {
     /// If you want to extract extensions from the http request, you should use the [`HttpExtension`](crate::extract::HttpExtension) extractor.
     #[cfg(feature = "extensions")]
     pub extensions: Extensions,
-    esocket: Arc<engineioxide::Socket<SocketData<A>>>,
+    conn: Arc<engineioxide::Socket<ConnData<A>>>,
 }
 
 impl<A: Adapter> Socket<A> {
     pub(crate) fn new(
         ns: Arc<Namespace<A>>,
-        esocket: Arc<engineioxide::Socket<SocketData<A>>>,
+        conn: Arc<engineioxide::Socket<ConnData<A>>>,
         parser: Parser,
     ) -> Self {
         // The session id is the credential of the connection: with the protocol v5 it is not
         // shared with the application, which can share the socket id with other clients.
-        let sid = match esocket.protocol.into() {
-            ProtocolVersion::V4 => esocket.id,
+        let sid = match conn.protocol.into() {
+            ProtocolVersion::V4 => conn.id,
             ProtocolVersion::V5 => Sid::new(),
         };
         Self {
@@ -396,7 +392,7 @@ impl<A: Adapter> Socket<A> {
             id: sid,
             #[cfg(feature = "extensions")]
             extensions: Extensions::new(),
-            esocket,
+            conn,
         }
     }
 
@@ -746,7 +742,7 @@ impl<A: Adapter> Socket<A> {
     /// See [`close_connection`](Self::close_connection) to close the connection and
     /// [`closed`](Self::closed) to wait for the connection to be closed.
     pub fn is_closed(&self) -> bool {
-        self.esocket.is_closed()
+        self.conn.is_closed()
     }
 
     /// # Wait for the underlying engine.io connection to be closed.
@@ -781,7 +777,7 @@ impl<A: Adapter> Socket<A> {
     /// io.ns("/", { async |s: SocketRef| {} }.with(auth_middleware));
     /// ```
     pub async fn closed(&self) {
-        self.esocket.closed().await
+        self.conn.closed().await
     }
 
     // Socket operators
@@ -824,10 +820,10 @@ impl<A: Adapter> Socket<A> {
     /// # Get the [`SocketIo`] context related to this socket
     ///
     /// # Panics
-    /// Because [`SocketData::io`] should be immediately set at the creation of the socket.
+    /// Because [`ConnData::io`] should be immediately set at the creation of the socket.
     /// this should never panic.
     pub(crate) fn get_io(&self) -> &SocketIo<A> {
-        self.esocket.data.io.get().unwrap()
+        self.conn.data.io.get().unwrap()
     }
 
     /// # Disconnect the socket from the current namespace,
@@ -878,7 +874,7 @@ impl<A: Adapter> Socket<A> {
     /// });
     /// ```
     pub fn close_connection(&self) {
-        for socket in self.connection().get_sockets() {
+        for socket in self.conn.data.sockets.all() {
             if socket.connected() {
                 // The connection is closed anyway: the packet is sent on a best-effort basis.
                 let ns = socket.ns.path.clone();
@@ -887,15 +883,15 @@ impl<A: Adapter> Socket<A> {
             socket.disconnect_with(DisconnectReason::ServerNSDisconnect);
         }
 
-        tracing::debug!(sid = %self.id, "closing connection");
-        self.esocket.close(EIoDisconnectReason::ForcedClose);
+        tracing::debug!(sid = %self.id, conn_id = %self.conn.id, "closing connection");
+        self.conn.close(EIoDisconnectReason::ForcedClose);
     }
 
     /// # Get the request info made by the client to connect.
     ///
     /// It might be used to retrieve the [`http::Extensions`]
     pub fn req_parts(&self) -> &http::request::Parts {
-        &self.esocket.req_parts
+        &self.conn.req_parts
     }
 
     /// # Get the [`TransportType`](crate::TransportType) used by the client to connect with this [`Socket`].
@@ -910,7 +906,7 @@ impl<A: Adapter> Socket<A> {
     ///     assert_eq!(socket.transport_type(), transport);
     /// });
     pub fn transport_type(&self) -> crate::TransportType {
-        self.esocket.transport_type()
+        self.conn.transport_type()
     }
 
     /// Get the socket.io [`ProtocolVersion`] used by the client to connect with this [`Socket`].
@@ -925,7 +921,7 @@ impl<A: Adapter> Socket<A> {
     ///     assert_eq!(socket.protocol(), v);
     /// });
     pub fn protocol(&self) -> crate::ProtocolVersion {
-        self.esocket.protocol.into()
+        self.conn.protocol.into()
     }
 
     /// # Get the socket namespace path.
@@ -938,11 +934,11 @@ impl<A: Adapter> Socket<A> {
     ///
     /// Return a future that resolves when the underlying transport is closed.
     pub(crate) async fn closing_server(&self) {
-        if !self.esocket.is_closed() {
-            tracing::debug!(sid = %self.id, "closing underlying transport");
-            self.esocket.close(EIoDisconnectReason::ClosingServer);
+        if !self.conn.is_closed() {
+            tracing::debug!(sid = %self.id, conn_id = %self.conn.id, "closing underlying transport");
+            self.conn.close(EIoDisconnectReason::ClosingServer);
         }
-        self.esocket.closed().await;
+        self.conn.closed().await;
     }
 
     /// Connect the socket to its namespace by sending it a connect packet.
@@ -968,7 +964,7 @@ impl<A: Adapter> Socket<A> {
     }
 
     pub(crate) fn reserve(&self) -> Result<Permit<'_>, SocketError> {
-        match self.esocket.reserve() {
+        match self.conn.reserve() {
             Ok(permit) => Ok(permit),
             Err(TrySendError::Full(_)) => Err(SocketError::InternalChannelFull),
             Err(TrySendError::Closed(_)) => Err(SocketError::Closed),
@@ -989,13 +985,13 @@ impl<A: Adapter> Socket<A> {
     pub(crate) fn send_raw_volatile(&self, value: Value) {
         match value {
             Value::Str(msg, None) => {
-                self.esocket.emit_volatile(msg);
+                self.conn.emit_volatile(msg);
             }
             Value::Str(msg, Some(bin_payloads)) => {
-                self.esocket.emit_many_volatile(msg, bin_payloads);
+                self.conn.emit_many_volatile(msg, bin_payloads);
             }
             Value::Bytes(bin) => {
-                self.esocket.emit_binary_volatile(bin);
+                self.conn.emit_binary_volatile(bin);
             }
         }
     }
@@ -1051,12 +1047,21 @@ impl<A: Adapter> Socket<A> {
         }
 
         // Once disconnected, the socket cannot join a room anymore: nothing is left behind.
-        self.ns.remove_socket(self);
+        self.remove();
     }
 
-    /// The data of the engine.io connection of this socket.
-    pub(crate) fn connection(&self) -> &SocketData<A> {
-        &self.esocket.data
+    /// Removes the socket from its namespace and from its connection.
+    ///
+    /// A socket holds its connection, which holds its sockets:
+    /// it must be removed from it for both to be dropped.
+    pub(crate) fn remove(&self) {
+        self.ns.remove_socket(self.id);
+        self.conn.data.sockets.remove(self);
+    }
+
+    /// Whether the socket has not joined its namespace yet: its connect middlewares are running.
+    pub(crate) fn connecting(&self) -> bool {
+        matches!(self.state.read().unwrap().lifecycle, Lifecycle::Created)
     }
 
     /// Called when the socket is gracefully disconnected from the server or the client
@@ -1090,8 +1095,8 @@ impl<A: Adapter> Socket<A> {
         };
 
         match handler {
-            Some(handler) => handler.call_with_defer(self, reason, |s| s.ns.remove_socket(&s)),
-            None => self.ns.remove_socket(&self),
+            Some(handler) => handler.call_with_defer(self, reason, |s| s.remove()),
+            None => self.remove(),
         }
     }
 
@@ -1166,12 +1171,14 @@ impl Socket<LocalAdapter> {
             #[cfg(feature = "state")]
             std::default::Default::default(),
         )));
-        let s = Socket::new(
+        let mut s = Socket::new(
             ns,
             engineioxide::Socket::new_dummy(sid, close_fn),
             Parser::default(),
         );
-        s.esocket.data.io.set(io).unwrap();
+        // The dummy socket has the given id, and not the one generated for the protocol v5.
+        s.id = sid;
+        s.conn.data.io.set(io).unwrap();
         s.state.write().unwrap().lifecycle = Lifecycle::Connected;
         s
     }
@@ -1214,10 +1221,10 @@ mod test {
 
     /// A socket which is not connected yet, as in a connect middleware.
     fn created_socket() -> Arc<Socket> {
-        let sid = Sid::new();
+        let conn_id = Sid::new();
         let ns = Namespace::<LocalAdapter>::new_dummy([]);
-        let esocket = engineioxide::Socket::new_dummy(sid, Box::new(|_, _| ()));
-        Socket::new(ns, esocket, Parser::default()).into()
+        let conn = engineioxide::Socket::new_dummy(conn_id, Box::new(|_, _| ()));
+        Socket::new(ns, conn, Parser::default()).into()
     }
 
     /// Register a disconnect handler which sends the reason it is called with.
@@ -1399,24 +1406,24 @@ mod test {
     /// protocol v5: the previous socket must not remove it from the namespace or the connection.
     #[tokio::test]
     async fn closed_socket_does_not_remove_its_successor() {
-        let sid = Sid::new();
+        let conn_id = Sid::new();
         let config = crate::SocketIoConfig::default();
         let ns = Namespace::<LocalAdapter>::new("/".into(), async || (), &(), &config);
-        let esocket = engineioxide::Socket::new_dummy(sid, Box::new(|_, _| ()));
+        let conn = engineioxide::Socket::new_dummy(conn_id, Box::new(|_, _| ()));
 
-        assert!(ns.clone().connect(esocket.clone(), None).await.is_ok());
-        let first = esocket.data.get_socket("/").unwrap();
+        assert!(ns.clone().connect(conn.clone(), None).await.is_ok());
+        let first = conn.data.sockets.get("/").unwrap();
         first
             .clone()
             .disconnect_with(DisconnectReason::ClientNSDisconnect);
         assert!(ns.get_socket(first.id).is_err());
-        assert!(esocket.data.get_socket("/").is_none());
+        assert!(conn.data.sockets.get("/").is_none());
 
-        assert!(ns.clone().connect(esocket.clone(), None).await.is_ok());
-        let second = esocket.data.get_socket("/").unwrap();
+        assert!(ns.clone().connect(conn.clone(), None).await.is_ok());
+        let second = conn.data.sockets.get("/").unwrap();
         assert!(!Arc::ptr_eq(&first, &second));
         assert_ne!(first.id, second.id);
-        assert_ne!(second.id, sid);
+        assert_ne!(second.id, conn_id);
 
         let mut rx = on_disconnect(&first);
         let reason = disconnect_reason(&mut rx).await;
@@ -1425,11 +1432,11 @@ mod test {
         first
             .clone()
             .disconnect_with(DisconnectReason::TransportClose);
-        ns.remove_socket(&first);
+        first.remove();
         tokio::task::yield_now().await;
 
         assert!(Arc::ptr_eq(&second, &ns.get_socket(second.id).unwrap()));
-        assert!(Arc::ptr_eq(&second, &esocket.data.get_socket("/").unwrap()));
+        assert!(Arc::ptr_eq(&second, &conn.data.sockets.get("/").unwrap()));
         assert!(second.connected());
     }
 
