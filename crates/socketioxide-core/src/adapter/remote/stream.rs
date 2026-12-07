@@ -319,7 +319,7 @@ impl<S, F, Fut> ReconnectStream<S, F, Fut> {
 impl<S, F, Fut, E> Stream for ReconnectStream<S, F, Fut>
 where
     S: Stream,
-    F: AsyncFnMut() -> Fut,
+    F: FnMut() -> Fut,
     Fut: Future<Output = Result<S, E>>,
     E: fmt::Display,
 {

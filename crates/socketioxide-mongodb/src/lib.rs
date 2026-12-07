@@ -359,7 +359,10 @@ impl<E: SocketEmitter, D: Driver> CoreAdapter<E> for CustomMongoDbAdapter<E, D> 
 
     fn init(self: Arc<Self>, on_success: impl FnOnce() + Send + 'static) -> Self::InitRes {
         let this = self.clone();
-        let resubscribe_fn = async move || this.driver.watch(this.uid, self.local.path()).await;
+        let resubscribe_fn = move || {
+            let this = this.clone();
+            async move { this.driver.watch(this.uid, this.local.path()).await }
+        };
 
         let fut = async move {
             let stream = self.driver.watch(self.uid, self.local.path()).await?;
@@ -522,7 +525,7 @@ impl<E: SocketEmitter, D: Driver> CoreAdapter<E> for CustomMongoDbAdapter<E, D> 
 
 impl<E: SocketEmitter, D: Driver> CustomMongoDbAdapter<E, D> {
     /// Handle the events of a stream until it ends.
-    async fn handle_ev_stream(self: &Arc<Self>, stream: impl Stream<Item = Item>) {
+    async fn handle_ev_stream(self: Arc<Self>, stream: impl Stream<Item = Item>) {
         let mut stream = pin!(stream);
         while let Some(item) = stream.next().await {
             match item {
