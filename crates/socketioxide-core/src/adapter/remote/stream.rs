@@ -1,12 +1,12 @@
-//! Shared stream constructs ([`AckStream`], [`DropStream`], [`ResponseHandlers`])
-//! for remote adapters.
+//! Shared stream constructs ([`AckStream`], [`DropStream`], [`ResponseHandlers`],
+//! [`ReconnectStream`]) for remote adapters.
 
 use std::{
     collections::HashMap,
     fmt,
     pin::Pin,
     sync::{Arc, Mutex},
-    task::{self, Poll},
+    task::{self, Poll, ready},
     time::Duration,
 };
 
@@ -251,6 +251,127 @@ where
         .take(serv_cnt)
         .take_until(time::sleep(timeout));
     DropStream::new(stream, handlers, req_id)
+}
+
+/// The delays between the attempts of a [`ReconnectStream`] to get a new stream.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Backoff {
+    /// The delay before the first attempt. It is doubled after each attempt.
+    pub min: Duration,
+    /// The maximum delay between two attempts.
+    pub max: Duration,
+}
+
+impl Default for Backoff {
+    fn default() -> Self {
+        Self {
+            min: Duration::from_millis(100),
+            max: Duration::from_secs(5),
+        }
+    }
+}
+
+pin_project! {
+    #[project = ReconnectStateProj]
+    enum ReconnectState<S, Fut> {
+        /// The current stream is polled.
+        Streaming { #[pin] stream: S },
+        /// The stream is lost, waiting before the next attempt to connect again.
+        Sleeping { #[pin] sleep: time::Sleep },
+        /// The stream is lost, connecting again.
+        Connecting { #[pin] fut: Fut },
+    }
+}
+
+pin_project! {
+    /// A [`Stream`] that never ends: it chains a first stream with
+    /// the streams returned by a `connect` function.
+    ///
+    /// The end of a stream means that its connection is lost: `connect` is called, with
+    /// an exponential [`Backoff`], until it returns a new stream. The events emitted in the
+    /// meantime are lost.
+    ///
+    /// A stream whose items are results and that is also lost when it yields an error
+    /// has to be ended at its first error before being wrapped.
+    pub struct ReconnectStream<S, F, Fut> {
+        #[pin]
+        state: ReconnectState<S, Fut>,
+        connect: F,
+        backoff: Backoff,
+        // The delay before the next attempt to connect again.
+        delay: Duration,
+        // When the current stream was created.
+        started_at: time::Instant,
+    }
+}
+
+impl<S, F, Fut> ReconnectStream<S, F, Fut> {
+    /// Create a new `ReconnectStream` that starts with `stream` and
+    /// calls `connect` to get a new one each time the current one ends.
+    pub fn new(stream: S, connect: F, backoff: Backoff) -> Self {
+        Self {
+            state: ReconnectState::Streaming { stream },
+            connect,
+            backoff,
+            delay: backoff.min,
+            started_at: time::Instant::now(),
+        }
+    }
+}
+
+impl<S, F, Fut, E> Stream for ReconnectStream<S, F, Fut>
+where
+    S: Stream,
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Result<S, E>>,
+    E: fmt::Display,
+{
+    type Item = S::Item;
+
+    fn poll_next(self: Pin<&mut Self>, cx: &mut task::Context<'_>) -> Poll<Option<Self::Item>> {
+        let mut this = self.project();
+        let state = match this.state.as_mut().project() {
+            ReconnectStateProj::Streaming { stream } => {
+                if let Some(item) = ready!(stream.poll_next(cx)) {
+                    return Poll::Ready(Some(item));
+                }
+                tracing::warn!("event stream lost, connecting again");
+
+                // Streams lost right after their creation must not be replaced in a hot loop.
+                if this.started_at.elapsed() > this.backoff.max {
+                    *this.delay = this.backoff.min;
+                }
+                ReconnectState::Sleeping {
+                    sleep: time::sleep(*this.delay),
+                }
+            }
+            ReconnectStateProj::Sleeping { sleep } => {
+                ready!(sleep.poll(cx));
+                *this.delay = (*this.delay * 2).min(this.backoff.max);
+                ReconnectState::Connecting {
+                    fut: (this.connect)(),
+                }
+            }
+            ReconnectStateProj::Connecting { fut } => match ready!(fut.poll(cx)) {
+                Ok(stream) => {
+                    tracing::info!("event stream connected again");
+                    *this.started_at = time::Instant::now();
+                    ReconnectState::Streaming { stream }
+                }
+                Err(err) => {
+                    tracing::warn!(%err, "could not connect the event stream again");
+                    ReconnectState::Sleeping {
+                        sleep: time::sleep(*this.delay),
+                    }
+                }
+            },
+        };
+
+        // The new state is polled on the next call, which is requested right away.
+        this.state.set(state);
+        cx.waker().wake_by_ref();
+        Poll::Pending
+    }
 }
 
 #[cfg(test)]
@@ -634,5 +755,110 @@ mod tests {
         assert_eq!(stream.serv_cnt, 0);
         assert_eq!(stream.ack_cnt, 3);
         assert_eq!(stream.total_ack_cnt, 3);
+    }
+
+    mod reconnect_stream {
+        use std::{
+            collections::VecDeque,
+            future::{Ready, ready},
+            pin::pin,
+            sync::{Arc, Mutex},
+            time::Duration,
+        };
+
+        use futures_core::stream::BoxStream;
+        use futures_util::{StreamExt, stream};
+        use tokio::time::Instant;
+
+        use super::super::{Backoff, ReconnectStream};
+
+        type TestStream = BoxStream<'static, u32>;
+        type Calls = Arc<Mutex<Vec<Duration>>>;
+
+        const BACKOFF: Backoff = Backoff {
+            min: Duration::from_millis(100),
+            max: Duration::from_millis(500),
+        };
+
+        /// A stream that yields the given items and ends.
+        fn items<const N: usize>(items: [u32; N]) -> TestStream {
+            Box::pin(stream::iter(items))
+        }
+
+        /// A stream that yields the given item after `delay` and ends.
+        fn item_after(delay: Duration, item: u32) -> TestStream {
+            Box::pin(stream::once(async move {
+                tokio::time::sleep(delay).await;
+                item
+            }))
+        }
+
+        /// A `connect` function that returns the given results, one per call.
+        /// The time elapsed since its creation is recorded at each call.
+        fn connector<const N: usize>(
+            results: [Result<TestStream, &'static str>; N],
+        ) -> (
+            impl FnMut() -> Ready<Result<TestStream, &'static str>>,
+            Calls,
+        ) {
+            let start = Instant::now();
+            let calls = Calls::default();
+            let mut results = VecDeque::from(results);
+            let connect = {
+                let calls = calls.clone();
+                move || {
+                    calls.lock().unwrap().push(start.elapsed());
+                    ready(results.pop_front().expect("unexpected call to connect"))
+                }
+            };
+            (connect, calls)
+        }
+
+        fn millis(calls: &Calls) -> Vec<u128> {
+            let calls = calls.lock().unwrap();
+            calls.iter().map(Duration::as_millis).collect()
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn yields_the_items_of_every_stream() {
+            let (connect, calls) = connector([Ok(items([3])), Ok(items([4, 5]))]);
+            let stream = ReconnectStream::new(items([1, 2]), connect, BACKOFF);
+            let items: Vec<u32> = stream.take(5).collect().await;
+            assert_eq!(items, [1, 2, 3, 4, 5]);
+            assert_eq!(calls.lock().unwrap().len(), 2);
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn retries_with_an_exponential_backoff() {
+            let (connect, calls) = connector([
+                Err("unreachable"),
+                Err("unreachable"),
+                Err("unreachable"),
+                Err("unreachable"),
+                Ok(items([1])),
+            ]);
+            let mut stream = pin!(ReconnectStream::new(items([]), connect, BACKOFF));
+            assert_eq!(stream.next().await, Some(1));
+            // The delays are 100, 200 and 400ms, then they are capped to 500ms.
+            assert_eq!(millis(&calls), [100, 300, 700, 1200, 1700]);
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn delay_is_reset_once_a_stream_lived_long_enough() {
+            let (connect, calls) = connector([
+                Err("unreachable"),
+                Err("unreachable"),
+                // Connected at 700ms and lost at 1700ms, longer than the maximum delay:
+                // the next delay is the minimum one.
+                Ok(item_after(Duration::from_secs(1), 1)),
+                // Lost right after its creation: the next delay keeps growing.
+                Ok(items([2])),
+                Ok(items([3])),
+            ]);
+            let stream = ReconnectStream::new(items([]), connect, BACKOFF);
+            let items: Vec<u32> = stream.take(3).collect().await;
+            assert_eq!(items, [1, 2, 3]);
+            assert_eq!(millis(&calls), [100, 300, 700, 1800, 2000]);
+        }
     }
 }

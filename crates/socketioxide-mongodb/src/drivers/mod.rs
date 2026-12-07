@@ -105,10 +105,10 @@ pub trait Driver: Clone + Send + Sync + 'static {
     /// sent for us. Here is the corresponding filter:
     /// `origin != self.uid && (target == null || target == self.uid)`.
     ///
-    /// The stream is lost when it yields an error or when it ends: the adapter drops it and
-    /// calls this method again until it succeeds.
     /// The stream must therefore only yield an error when events are lost, for instance when
     /// the connection is closed. An event that cannot be decoded should be skipped.
+    ///
+    /// On error, the stream is closed and re-openned by a new `watch` call.
     fn watch(
         &self,
         server_id: Uid,
