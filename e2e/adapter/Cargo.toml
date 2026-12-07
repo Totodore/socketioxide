@@ -27,7 +27,7 @@ socketioxide-postgres = { path = "../../crates/socketioxide-postgres", features 
 
 hyper-util = { workspace = true, features = ["tokio"] }
 hyper = { workspace = true, features = ["server", "http1"] }
-tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time"] }
 futures-util.workspace = true
 tracing-subscriber.workspace = true
 tracing.workspace = true

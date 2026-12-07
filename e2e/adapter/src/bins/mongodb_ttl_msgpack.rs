@@ -26,7 +26,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let collection = format!("socket.io-ttl-{variant}");
     let config = MongoDbAdapterConfig::new()
         .with_expiration_strategy(strategy)
-        .with_collection(collection);
+        .with_collection(collection)
+        .with_hb_interval(Duration::from_secs(1))
+        .with_hb_timeout(Duration::from_secs(5));
     let adapter =
         MongoDbAdapterCtr::new_with_mongodb_config(client.database("test"), config).await?;
 
@@ -35,7 +37,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .with_parser(socketioxide::ParserConfig::msgpack())
         .build_svc();
 
-    io.ns("/", adapter_e2e::handler).await.unwrap();
+    io.ns("/", adapter_e2e::mongodb_utils::handler)
+        .await
+        .unwrap();
 
     info!("Starting server with v5 protocol");
     let port: u16 = std::env::var("PORT")
