@@ -41,12 +41,12 @@ impl StubDriver {
 
 struct EvStream(mpsc::Receiver<Item>);
 impl Stream for EvStream {
-    type Item = Result<Item, Infallible>;
+    type Item = Item;
     fn poll_next(
         mut self: Pin<&mut Self>,
         cx: &mut task::Context<'_>,
     ) -> task::Poll<Option<Self::Item>> {
-        self.0.poll_recv(cx).map(|item| item.map(Ok))
+        self.0.poll_recv(cx)
     }
 }
 

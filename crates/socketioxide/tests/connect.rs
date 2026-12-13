@@ -1,12 +1,19 @@
+mod fixture;
 mod utils;
 
 use bytes::Bytes;
 use engineioxide::Packet::*;
 use serde::Serialize;
-use socketioxide::{SendError, SocketError, SocketIo, extract::SocketRef, handler::ConnectHandler};
+use socketioxide::{
+    SendError, SocketError, SocketIo,
+    extract::{AckSender, SocketRef},
+    handler::ConnectHandler,
+};
 use socketioxide_core::{Value, packet::Packet, parser::Parse};
 use socketioxide_parser_common::CommonParser;
 use tokio::sync::mpsc;
+
+use fixture::{create_server, create_ws_connection};
 
 fn create_msg(ns: &'static str, event: &str, data: impl Serialize) -> engineioxide::Packet {
     let packet = Packet::event(ns, CommonParser.encode_value(&data, Some(event)).unwrap());
@@ -275,4 +282,188 @@ async fn duplicate_connect_packet() {
     });
     stx.try_send(create_msg("/", "test", ())).unwrap();
     timeout_rcv(&mut rx).await;
+}
+
+/// A connect middleware can watch the connection with [`Socket::closed`] and
+/// [`Socket::is_closed`] to stop as soon as the client leaves.
+///
+/// [`Socket::closed`]: socketioxide::socket::Socket::closed
+/// [`Socket::is_closed`]: socketioxide::socket::Socket::is_closed
+#[tokio::test]
+async fn closed_in_middleware() {
+    let (svc, io) = create_server().await;
+    let (tx, mut rx) = mpsc::channel::<bool>(2);
+
+    let middleware = async move |s: SocketRef| {
+        tx.try_send(s.is_closed()).unwrap();
+        s.closed().await;
+        tx.try_send(s.is_closed()).unwrap();
+        Err::<(), _>("client gone")
+    };
+    io.ns("/", { async || () }.with(middleware));
+
+    let ws = create_ws_connection(&svc).await;
+    assert!(!timeout_rcv(&mut rx).await);
+    // The middleware is still waiting for the connection to be closed.
+    assert_err!(timeout_rcv_opt(&mut rx).await);
+
+    drop(ws);
+    let closed = tokio::time::timeout(std::time::Duration::from_millis(200), rx.recv()).await;
+    assert!(closed.expect("timeout: `closed` did not resolve").unwrap());
+}
+
+/// [`Socket::closed`] follows the connection and not the namespace:
+/// a namespace disconnection does not resolve it.
+///
+/// [`Socket::closed`]: socketioxide::socket::Socket::closed
+#[tokio::test]
+async fn closed_follows_the_connection() {
+    let (svc, io) = create_server().await;
+    let (tx, mut rx) = mpsc::channel::<SocketRef>(1);
+
+    io.ns("/", async move |s: SocketRef| tx.try_send(s).unwrap());
+
+    let ws = create_ws_connection(&svc).await;
+    let s = timeout_rcv(&mut rx).await;
+    assert!(s.connected());
+    assert!(!s.is_closed());
+
+    // The socket leaves the namespace but the client keeps the connection open.
+    s.clone().disconnect().unwrap();
+    assert!(!s.connected());
+    let closed = tokio::time::timeout(std::time::Duration::from_millis(50), s.closed()).await;
+    assert_err!(closed);
+    assert!(!s.is_closed());
+
+    drop(ws);
+    tokio::time::timeout(std::time::Duration::from_millis(200), s.closed())
+        .await
+        .expect("timeout: `closed` did not resolve");
+    assert!(s.is_closed());
+}
+
+/// A client may emit as soon as it reads the connect packet: a handler registered by the
+/// connect handler before its first await point must get this event.
+/// See <https://github.com/Totodore/socketioxide/issues/828>.
+#[tokio::test]
+async fn event_sent_on_connect_packet_reaches_handler() {
+    use fixture::send_req;
+    use http::Method;
+
+    let (svc, io) = SocketIo::new_svc();
+    io.ns("/", async |s: SocketRef| {
+        s.on("ping", async |ack: AckSender| {
+            ack.send("pong").ok();
+        });
+    });
+
+    // The client is a task of its own: on this current thread runtime, the connect packet
+    // wakes it up before any task spawned once the packet is queued.
+    let client = tokio::spawn(async move {
+        let open = send_req(&svc, "transport=polling".into(), Method::GET, None).await;
+        let open: serde_json::Value = serde_json::from_str(&open).unwrap();
+        let params = format!("transport=polling&sid={}", open["sid"].as_str().unwrap());
+
+        send_req(&svc, params.clone(), Method::POST, Some("40".into())).await;
+        let connect = send_req(&svc, params.clone(), Method::GET, None).await;
+        assert!(connect.starts_with("0{"), "connect packet: {connect}");
+
+        let ping = r#"421["ping"]"#.to_string();
+        send_req(&svc, params.clone(), Method::POST, Some(ping)).await;
+        // Poll until the ack: the server may send other packets first, like a heartbeat.
+        loop {
+            let packets = send_req(&svc, params.clone(), Method::GET, None).await;
+            if packets.contains(r#"31["pong"]"#) {
+                break;
+            }
+        }
+    });
+
+    let ack = tokio::time::timeout(std::time::Duration::from_millis(200), client).await;
+    ack.expect("the event sent on the connect packet was dropped")
+        .unwrap();
+}
+
+/// With the protocol v5, each socket of a connection has an id of its own, sent in its connect
+/// packet, which is not the engine.io session id. The packets of the connection reach the socket
+/// of their namespace, and the end of the connection disconnects all of them.
+#[tokio::test]
+pub async fn socket_id_per_namespace() {
+    use futures_util::{SinkExt, StreamExt};
+    use socketioxide::socket::Sid;
+    use tokio_tungstenite::tungstenite::Message;
+
+    let (svc, io) = create_server().await;
+    let (event_tx, mut event_rx) = mpsc::channel::<(String, Sid)>(4);
+    let (disconnect_tx, mut disconnect_rx) = mpsc::channel::<Sid>(4);
+    for ns in ["/", "/admin"] {
+        let (event_tx, disconnect_tx) = (event_tx.clone(), disconnect_tx.clone());
+        io.ns(ns, async move |s: SocketRef| {
+            s.on("test", async move |s: SocketRef| {
+                event_tx.try_send((s.ns().to_string(), s.id)).unwrap();
+            });
+            s.on_disconnect(async move |s: SocketRef| {
+                disconnect_tx.try_send(s.id).unwrap();
+            });
+        });
+    }
+
+    // The fixture connects to "/" and does not read the packets.
+    let mut ws = create_ws_connection(&svc).await;
+    ws.send(Message::text("40/admin,{}")).await.unwrap();
+    // The next packet, answering pings.
+    async fn next_text(
+        ws: &mut (impl StreamExt<Item = TResult> + SinkExt<Message> + Unpin),
+    ) -> String {
+        loop {
+            match ws.next().await.unwrap().unwrap() {
+                Message::Text(msg) if msg.as_str() == "2" => {
+                    assert!(ws.send(Message::text("3")).await.is_ok());
+                }
+                Message::Text(msg) => return msg.to_string(),
+                msg => panic!("unexpected message: {msg:?}"),
+            }
+        }
+    }
+    type TResult = Result<Message, tokio_tungstenite::tungstenite::Error>;
+    let open = next_text(&mut ws).await;
+    let session: serde_json::Value = serde_json::from_str(&open[1..]).unwrap();
+    let session = session["sid"].as_str().unwrap().to_string();
+    let mut connected = Vec::new();
+    for _ in 0..2 {
+        let packet = next_text(&mut ws).await;
+        let (ns, payload) = match packet.strip_prefix("40/admin,") {
+            Some(payload) => ("/admin", payload),
+            None => ("/", packet.strip_prefix("40").unwrap()),
+        };
+        let payload: serde_json::Value = serde_json::from_str(payload).unwrap();
+        connected.push((ns, payload["sid"].as_str().unwrap().to_string()));
+    }
+    connected.sort();
+    let [(_, root), (_, admin)] = connected.try_into().unwrap();
+
+    assert_ne!(root, admin);
+    assert_ne!(root, session);
+    assert_ne!(admin, session);
+    let root: Sid = root.parse().unwrap();
+    let admin: Sid = admin.parse().unwrap();
+    assert!(io.get_socket(root).is_some());
+    assert!(io.of("/admin").unwrap().get_socket(admin).is_some());
+    assert!(io.get_socket(session.parse().unwrap()).is_none());
+
+    ws.send(Message::text("42/admin,[\"test\"]")).await.unwrap();
+    assert_eq!(timeout_rcv(&mut event_rx).await, ("/admin".into(), admin));
+    ws.send(Message::text("42[\"test\"]")).await.unwrap();
+    assert_eq!(timeout_rcv(&mut event_rx).await, ("/".into(), root));
+
+    // The end of the connection disconnects the sockets of both namespaces.
+    ws.send(Message::text("1")).await.unwrap();
+    let mut disconnected = [
+        timeout_rcv(&mut disconnect_rx).await,
+        timeout_rcv(&mut disconnect_rx).await,
+    ];
+    disconnected.sort();
+    let mut expected = [root, admin];
+    expected.sort();
+    assert_eq!(disconnected, expected);
 }

@@ -5,7 +5,6 @@ edition = "2021"
 
 [dependencies]
 socketioxide = { workspace = true, features = [
-    "tracing",
     "extensions",
     "state",
 ] }

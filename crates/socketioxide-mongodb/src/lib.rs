@@ -92,6 +92,7 @@ use std::{
     borrow::Cow,
     collections::HashMap,
     fmt, future,
+    pin::pin,
     sync::{Arc, Mutex, OnceLock},
     time::Duration,
 };
@@ -114,8 +115,8 @@ use socketioxide_core::{
             },
             request::RemoteRequestHandler,
             stream::{
-                AckStream, ChanStream, DropStream, ResponseHandlers, insert_response_handler,
-                wait_responses,
+                AckStream, Backoff, ChanStream, DropStream, ReconnectStream, ResponseHandlers,
+                insert_response_handler, wait_responses,
             },
         },
     },
@@ -357,8 +358,15 @@ impl<E: SocketEmitter, D: Driver> CoreAdapter<E> for CustomMongoDbAdapter<E, D> 
     }
 
     fn init(self: Arc<Self>, on_success: impl FnOnce() + Send + 'static) -> Self::InitRes {
+        let this = self.clone();
+        let resubscribe_fn = move || {
+            let this = this.clone();
+            async move { this.driver.watch(this.uid, this.local.path()).await }
+        };
+
         let fut = async move {
             let stream = self.driver.watch(self.uid, self.local.path()).await?;
+            let stream = ReconnectStream::new(stream, resubscribe_fn, Backoff::default());
             let ev_stream_task = tokio::spawn(self.clone().handle_ev_stream(stream)).abort_handle();
             assert!(
                 self.ev_stream_task.set(ev_stream_task).is_ok(),
@@ -516,49 +524,40 @@ impl<E: SocketEmitter, D: Driver> CoreAdapter<E> for CustomMongoDbAdapter<E, D> 
 }
 
 impl<E: SocketEmitter, D: Driver> CustomMongoDbAdapter<E, D> {
-    async fn handle_ev_stream(
-        self: Arc<Self>,
-        mut stream: impl Stream<Item = Result<Item, D::Error>> + Unpin,
-    ) {
+    /// Handle the events of a stream until it ends.
+    async fn handle_ev_stream(self: Arc<Self>, stream: impl Stream<Item = Item>) {
+        let mut stream = pin!(stream);
         while let Some(item) = stream.next().await {
             match item {
-                Ok(Item {
+                Item {
                     header: ItemHeader::Req { target, .. },
                     data,
                     ..
-                }) if target.is_none_or(|id| id == self.uid) => {
+                } if target.is_none_or(|id| id == self.uid) => {
                     tracing::debug!(?target, "request header");
                     if let Err(e) = self.recv_item(data) {
-                        tracing::warn!("error receiving request from driver: {e}");
+                        tracing::warn!(%e, "error receiving request from driver");
                     }
                 }
-                Ok(Item {
+                Item {
                     header: ItemHeader::Req { target, .. },
                     ..
-                }) => {
-                    tracing::debug!(
-                        ?target,
-                        "receiving request which is not for us, skipping..."
-                    );
+                } => {
+                    tracing::debug!(?target, "receiving request which is not for us, skipping");
                 }
-                Ok(
-                    item @ Item {
-                        header: ItemHeader::Res { request, .. },
-                        ..
-                    },
-                ) => {
+                item @ Item {
+                    header: ItemHeader::Res { request, .. },
+                    ..
+                } => {
                     tracing::trace!(?request, "received response");
                     let handlers = self.responses.lock().unwrap();
                     if let Some(tx) = handlers.get(&request) {
                         if let Err(e) = tx.try_send(item) {
-                            tracing::warn!("error sending response to handler: {e}");
+                            tracing::warn!(%e, "error sending response to handler");
                         }
                     } else {
                         tracing::warn!(?request, ?handlers, "could not find req handler");
                     }
-                }
-                Err(e) => {
-                    tracing::warn!("error receiving event from driver: {e}");
                 }
             }
         }
@@ -622,7 +621,7 @@ impl<E: SocketEmitter, D: Driver> RemoteOperations<E> for CustomMongoDbAdapter<E
             let data = match rmp_serde::from_slice::<Response<T>>(&data) {
                 Ok(data) => Some(data),
                 Err(e) => {
-                    tracing::warn!(header = ?header, "error decoding response: {e}");
+                    tracing::warn!(?header, %e, "error decoding response");
                     None
                 }
             };
@@ -670,7 +669,7 @@ impl<E: SocketEmitter, D: Driver> RemoteRequestHandler<E> for CustomMongoDbAdapt
         req_origin: Uid,
         res: Response<T>,
     ) -> impl Future<Output = Result<(), Error<D>>> + Send + 'static {
-        tracing::trace!(?res, "sending response for {req_id} req to {req_origin}");
+        tracing::trace!(%req_id, %req_origin, ?res, "sending response");
         let driver = self.driver.clone();
         let head = ItemHeader::Res {
             request: req_id,
@@ -805,7 +804,7 @@ mod tests {
     struct StubDriver(Mode);
     impl Driver for StubDriver {
         type Error = std::io::Error;
-        type EvStream = futures_util::stream::Empty<Result<Item, Self::Error>>;
+        type EvStream = futures_util::stream::Empty<Item>;
 
         async fn watch(&self, _: Uid, _: &str) -> Result<Self::EvStream, Self::Error> {
             Ok(futures_util::stream::empty())

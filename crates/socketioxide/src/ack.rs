@@ -151,8 +151,7 @@ impl AckInnerStream {
             });
             count += 1;
         }
-        #[cfg(feature = "tracing")]
-        tracing::debug!("broadcast with ack to {count} sockets");
+        tracing::debug!(count, "broadcast with ack to sockets");
         (AckInnerStream::Stream { rxs }, count)
     }
 

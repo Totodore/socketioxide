@@ -16,7 +16,6 @@ engineioxide = { version = "0.3.0", features = ["v3"] }
 
 ## Feature flags :
 * `v3`: Enable the engine.io v3 protocol
-* `tracing`: Enable tracing logs with the `tracing` crate
 
 ## Basic example with axum :
 ```rust

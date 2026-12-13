@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use hyper::server::conn::http1;
 use hyper_util::rt::TokioIo;
 use socketioxide::{ParserConfig, SocketIo};
@@ -18,7 +20,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     tracing::subscriber::set_global_default(subscriber)?;
     let variant = std::env::args().next().unwrap();
     let variant = variant.split("/").last().unwrap();
-    let config = PostgresAdapterConfig::new().with_prefix(format!("socket.io-{variant}"));
+    let config = PostgresAdapterConfig::new()
+        .with_prefix(format!("socket.io-{variant}"))
+        .with_hb_interval(Duration::from_secs(1))
+        .with_hb_timeout(Duration::from_secs(5));
 
     let pg_pool = PgPool::connect("postgres://socketio:socketio@localhost:5432/socketio").await?;
     let adapter = PostgresAdapterCtr::new_with_sqlx_config(pg_pool, config);
@@ -27,7 +32,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .with_adapter::<SqlxAdapter<_>>(adapter)
         .build_svc();
 
-    io.ns("/", adapter_e2e::handler).await?;
+    io.ns("/", adapter_e2e::postgres_utils::handler).await?;
 
     info!("Starting server with v5 protocol");
     let port: u16 = std::env::var("PORT")

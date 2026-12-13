@@ -44,7 +44,7 @@ impl<E: fmt::Display + Send + 'static> Spawnable for InitRes<E> {
     fn spawn(self) {
         tokio::spawn(async move {
             if let Err(e) = self.0.await {
-                tracing::error!("error initializing adapter: {e}");
+                tracing::error!(%e, "error initializing adapter");
             }
         });
     }

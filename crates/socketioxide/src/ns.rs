@@ -1,14 +1,14 @@
 use std::{
-    collections::{HashMap, HashSet},
-    sync::{Arc, Mutex, RwLock, Weak},
+    collections::HashMap,
+    sync::{Arc, RwLock, Weak},
     time::Duration,
 };
 
 use crate::{
-    ProtocolVersion, SocketError, SocketIoConfig,
+    SocketError, SocketIoConfig,
     ack::AckInnerStream,
     adapter::Adapter,
-    client::SocketData,
+    client::ConnData,
     errors::{ConnectFail, Error},
     handler::{BoxedConnectHandler, ConnectHandler, MakeErasedHandler},
     parser::Parser,
@@ -17,7 +17,7 @@ use crate::{
 use socketioxide_core::{
     Sid, Str, Uid, Value,
     adapter::{BroadcastIter, CoreLocalAdapter, RemoteSocketData, SocketEmitter},
-    packet::{ConnectPacket, Packet, PacketData},
+    packet::Packet,
     parser::Parse,
 };
 
@@ -32,33 +32,8 @@ pub struct Namespace<A: Adapter> {
     pub(crate) adapter: Arc<A>,
     parser: Parser,
     handler: BoxedConnectHandler<A>,
+    /// The sockets of the namespace, by socket id.
     sockets: RwLock<HashMap<Sid, Arc<Socket<A>>>>,
-    /// The ids of the sockets that are connecting to this namespace, but which are not yet
-    /// in [`Self::sockets`] because their middlewares are still running.
-    connecting: Mutex<HashSet<Sid>>,
-}
-
-/// Marks a socket as connecting to a namespace until dropped.
-struct ConnectingGuard<'a, A: Adapter> {
-    ns: &'a Namespace<A>,
-    sid: Sid,
-}
-impl<'a, A: Adapter> ConnectingGuard<'a, A> {
-    /// Returns `None` if the socket is already connected or connecting to this namespace.
-    fn new(ns: &'a Namespace<A>, sid: Sid) -> Option<Self> {
-        let mut connecting = ns.connecting.lock().unwrap();
-        // A socket is inserted in `sockets` before its guard is dropped, so it is
-        // always found in at least one of them when the connection is in progress or done.
-        if ns.sockets.read().unwrap().contains_key(&sid) || !connecting.insert(sid) {
-            return None;
-        }
-        Some(Self { ns, sid })
-    }
-}
-impl<A: Adapter> Drop for ConnectingGuard<'_, A> {
-    fn drop(&mut self) {
-        self.ns.connecting.lock().unwrap().remove(&self.sid);
-    }
 }
 
 /// ===== impl NamespaceCtr =====
@@ -112,7 +87,6 @@ impl<A: Adapter> Namespace<A> {
             handler,
             parser,
             sockets: HashMap::new().into(),
-            connecting: HashSet::new().into(),
             adapter: Arc::new(A::new(
                 adapter_state,
                 CoreLocalAdapter::new(Emitter::new(ns.clone(), parser, path, ack_timeout, uid)),
@@ -124,65 +98,67 @@ impl<A: Adapter> Namespace<A> {
     ///
     /// Middlewares are first called to check if the connection is allowed.
     /// * If the handler returns an error, a connect_error packet is sent to the client.
-    /// * If the handler returns Ok, a connect packet is sent to the client and the handler `is` called.
+    /// * If the handler returns Ok, a connect packet is sent to the client and the handler is called.
+    ///   It runs up to its first await point before this function returns, the rest of it is spawned.
     ///
-    /// A connect packet for a socket already connected or connecting to this namespace is ignored.
+    /// A connect packet for a connection already in or joining this namespace is ignored.
     /// Otherwise it would run the handlers twice and replace (or remove, if the middlewares reject
-    /// it) the socket with the same id, without calling its disconnect handler.
+    /// it) the socket of the connection, without calling its disconnect handler.
     pub(crate) async fn connect(
         self: Arc<Self>,
-        sid: Sid,
-        esocket: Arc<engineioxide::Socket<SocketData<A>>>,
+        conn: Arc<engineioxide::Socket<ConnData<A>>>,
         auth: Option<Value>,
     ) -> Result<(), ConnectFail> {
-        let Some(_guard) = ConnectingGuard::new(&self, sid) else {
-            #[cfg(feature = "tracing")]
-            tracing::debug!(%sid, ?self.path, "ignoring duplicate connect packet");
-            return Err(ConnectFail);
-        };
+        let socket: Arc<Socket<A>> = Socket::new(self.clone(), conn.clone(), self.parser).into();
+        let sid = socket.id;
 
-        let socket: Arc<Socket<A>> =
-            Socket::new(sid, self.clone(), esocket.clone(), self.parser).into();
+        // The socket is in its connection from now on, before its middlewares:
+        // a connection has at most one socket in a namespace, joined or not.
+        if !conn.data.sockets.add(socket.clone()) {
+            tracing::debug!(conn_id = %conn.id, ns = %self.path, "ignoring duplicate connect packet");
+            return Err(ConnectFail);
+        }
 
         if let Err(e) = self.handler.call_middleware(socket.clone(), &auth).await {
-            #[cfg(feature = "tracing")]
-            tracing::trace!(ns = self.path.as_str(), ?socket.id, "emitting connect_error packet");
+            tracing::trace!(%sid, ns = %self.path, "emitting connect_error packet");
 
             // user middleware code might have made the socket join some
             // room in the local/remote adapter. The socket never enters `self.sockets`,
-            // so nothing else will ever clean it up.
-            self.remove_socket(sid);
+            // so nothing else will ever clean it up. Once disconnected, it cannot join a room anymore.
+            socket.cancel_connect();
 
             let data = e.to_string();
-            if let Err(_e) = socket.send(Packet::connect_error(self.path.clone(), data)) {
-                #[cfg(feature = "tracing")]
-                tracing::debug!(%sid, "error sending connect_error packet: {_e}, closing conn");
+            if let Err(e) = socket.send(Packet::connect_error(self.path.clone(), data)) {
+                tracing::debug!(
+                    %sid,
+                    ns = %self.path,
+                    %e,
+                    "error sending connect_error packet,
+                    closing conn"
+                );
 
-                esocket.close(engineioxide::DisconnectReason::PacketParsingError);
+                conn.close(engineioxide::DisconnectReason::TransportError);
             }
             return Err(ConnectFail);
         }
 
         self.sockets.write().unwrap().insert(sid, socket.clone());
-        #[cfg(feature = "tracing")]
-        tracing::trace!(?socket.id, ?self.path, "socket added to namespace");
+        tracing::trace!(%sid, ns = %self.path, "socket added to namespace");
 
-        let protocol = esocket.protocol.into();
-        let payload = ConnectPacket { sid: socket.id };
-        let payload = match protocol {
-            ProtocolVersion::V5 => Some(self.parser.encode_default(&payload).unwrap()),
-            ProtocolVersion::V4 => None,
-        };
-        if let Err(_e) = socket.send(Packet::connect(self.path.clone(), payload)) {
-            #[cfg(feature = "tracing")]
-            tracing::debug!(%sid, "error sending connect packet: {_e}, closing conn");
+        // The socket is in the namespace: it can be closed at any time from now on.
+        // It is connected, and its handlers are called, only if its connect packet is sent.
+        if let Err(e) = socket.connect() {
+            tracing::debug!(%sid, ns = %self.path, %e, "error sending connect packet");
 
-            self.remove_socket(sid);
-            esocket.close(engineioxide::DisconnectReason::TransportError);
+            socket.cancel_connect();
+            conn.close(engineioxide::DisconnectReason::TransportError);
+
             return Err(ConnectFail);
         }
 
-        socket.set_connected(true);
+        // The client may emit as soon as it reads the connect packet. The handler is not only
+        // spawned: it runs here up to its first await point, to register the handlers of the
+        // socket before a task gets a chance to read these events.
         self.handler.call(socket, auth);
 
         Ok(())
@@ -190,23 +166,12 @@ impl<A: Adapter> Namespace<A> {
 
     /// Removes a socket from a namespace
     pub fn remove_socket(&self, sid: Sid) {
-        #[cfg(feature = "tracing")]
-        tracing::trace!(?sid, ?self.path, "removing socket from namespace");
+        tracing::trace!(%sid, ns = %self.path, "removing socket from namespace");
 
+        // The socket is removed from the namespace before its rooms: the operators only change
+        // the rooms of the sockets of the namespace, so nothing is added once they are removed.
         self.sockets.write().unwrap().remove(&sid);
         self.adapter.get_local().del_all(sid);
-    }
-
-    pub fn has(&self, sid: Sid) -> bool {
-        self.sockets.read().unwrap().values().any(|s| s.id == sid)
-    }
-
-    pub fn recv(&self, sid: Sid, packet: PacketData) -> Result<(), Error> {
-        match packet {
-            PacketData::Connect(_) => unreachable!("connect packets should be handled before"),
-            PacketData::ConnectError(_) => Err(Error::InvalidPacketType),
-            packet => self.get_socket(sid)?.recv(packet),
-        }
     }
 
     pub fn get_socket(&self, sid: Sid) -> Result<Arc<Socket<A>>, Error> {
@@ -233,26 +198,20 @@ impl<A: Adapter> Namespace<A> {
         use futures_util::future;
         let sockets = self.sockets.read().unwrap().clone();
 
-        #[cfg(feature = "tracing")]
-        tracing::debug!(?self.path, "closing {} sockets in namespace", sockets.len());
+        tracing::debug!(ns = %self.path, count = sockets.len(), "closing sockets in namespace");
 
-        if reason == DisconnectReason::ClosingServer {
-            // When closing the underlying transport, this will indirectly close the socket
-            // Therefore there is no need to manually call `s.close()`.
-            future::join_all(sockets.values().map(|s| s.close_underlying_transport())).await;
-        } else {
-            for s in sockets.into_values() {
-                let _sid = s.id;
-                s.close(reason);
-            }
+        // The sockets are disconnected here: once the namespace is removed from the client,
+        // they cannot be found anymore when their connection is closed.
+        for s in sockets.values() {
+            s.clone().disconnect_with(reason);
         }
-        #[cfg(feature = "tracing")]
-        tracing::debug!(?self.path, "all sockets in namespace closed");
+        if reason == DisconnectReason::ClosingServer {
+            future::join_all(sockets.values().map(|s| s.closing_server())).await;
+        }
+        tracing::debug!(ns = %self.path, "all sockets in namespace closed");
 
-        let _err = self.adapter.close().await;
-        #[cfg(feature = "tracing")]
-        if let Err(err) = _err {
-            tracing::debug!(?err, ?self.path, "could not close adapter");
+        if let Err(err) = self.adapter.close().await {
+            tracing::debug!(ns = %self.path, ?err, "could not close adapter");
         }
     }
 }
@@ -468,11 +427,9 @@ impl<A: Adapter> std::fmt::Debug for Namespace<A> {
     }
 }
 
-#[cfg(feature = "tracing")]
 impl<A: Adapter> Drop for Namespace<A> {
     fn drop(&mut self) {
-        #[cfg(feature = "tracing")]
-        tracing::debug!("dropping namespace {}", self.path);
+        tracing::debug!(ns = %self.path, "dropping namespace");
     }
 }
 
@@ -480,26 +437,32 @@ impl<A: Adapter> Drop for Namespace<A> {
 mod tests {
     use super::*;
     use crate::{adapter::LocalAdapter, extract::SocketRef, handler::ConnectHandler};
-    use engineioxide::Socket as EIoSocket;
+    use engineioxide::Socket as EIoConn;
     use socketioxide_core::adapter::CoreAdapter;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use tokio::sync::Notify;
 
     #[tokio::test]
     async fn rejected_middleware_cleans_up_joined_rooms() {
-        let sid = Sid::new();
+        // The id of the rejected socket, which is not the id of its connection.
+        let sid = Arc::new(std::sync::OnceLock::new());
         let ns = Namespace::<LocalAdapter>::new(
             Str::from("/"),
-            { async || () }.with(async |s: SocketRef| {
-                s.join("room1");
-                Err::<(), _>(std::io::Error::other("rejected"))
+            { async || () }.with({
+                let sid = sid.clone();
+                async move |s: SocketRef| {
+                    s.join("room1");
+                    sid.set(s.id).unwrap();
+                    Err::<(), _>(std::io::Error::other("rejected"))
+                }
             }),
             &(),
             &SocketIoConfig::default(),
         );
-        let esocket = EIoSocket::new_dummy(sid, Box::new(|_, _| ()));
+        let conn = EIoConn::new_dummy(Sid::new(), Box::new(|_, _| ()));
 
-        assert!(ns.clone().connect(sid, esocket, None).await.is_err());
+        assert!(ns.clone().connect(conn, None).await.is_err());
+        let sid = *sid.get().unwrap();
         assert!(ns.adapter.get_local().socket_rooms(sid).is_empty());
     }
 
@@ -523,27 +486,27 @@ mod tests {
 
     #[tokio::test]
     async fn duplicate_connect_keeps_the_first_socket() {
-        let sid = Sid::new();
+        let conn_id = Sid::new();
         let calls = Arc::new(AtomicUsize::new(0));
         let ns = counting_ns(calls.clone());
-        let esocket = EIoSocket::new_dummy(sid, Box::new(|_, _| ()));
+        let conn = EIoConn::new_dummy(conn_id, Box::new(|_, _| ()));
 
-        assert!(ns.clone().connect(sid, esocket.clone(), None).await.is_ok());
-        let socket = ns.get_socket(sid).unwrap();
+        assert!(ns.clone().connect(conn.clone(), None).await.is_ok());
+        let socket = conn.data.sockets.get("/").unwrap();
 
-        assert!(ns.clone().connect(sid, esocket, None).await.is_err());
+        assert!(ns.clone().connect(conn, None).await.is_err());
 
         // The middleware would have rejected the second connection and removed the socket rooms.
         assert_eq!(calls.load(Ordering::SeqCst), 1);
-        assert!(Arc::ptr_eq(&socket, &ns.get_socket(sid).unwrap()));
-        assert_eq!(ns.adapter.get_local().socket_rooms(sid).len(), 1);
+        assert!(Arc::ptr_eq(&socket, &ns.get_socket(socket.id).unwrap()));
+        assert_eq!(ns.adapter.get_local().socket_rooms(socket.id).len(), 1);
     }
 
     /// The socket only enters the namespace after its middleware:
     /// a duplicate can be received while the first connection is still pending.
     #[tokio::test]
     async fn duplicate_connect_during_pending_middleware_is_ignored() {
-        let sid = Sid::new();
+        let conn_id = Sid::new();
         let calls = Arc::new(AtomicUsize::new(0));
         let started = Arc::new(Notify::new());
         let release = Arc::new(Notify::new());
@@ -561,26 +524,26 @@ mod tests {
             &(),
             &SocketIoConfig::default(),
         );
-        let esocket = EIoSocket::new_dummy(sid, Box::new(|_, _| ()));
+        let conn = EIoConn::new_dummy(conn_id, Box::new(|_, _| ()));
 
-        let first = tokio::spawn(ns.clone().connect(sid, esocket.clone(), None));
+        let first = tokio::spawn(ns.clone().connect(conn.clone(), None));
         started.notified().await;
 
         // Without a timeout, a duplicate waiting on the pending middleware would block this test.
-        let duplicate = ns.clone().connect(sid, esocket, None);
+        let duplicate = ns.clone().connect(conn, None);
         let duplicate = tokio::time::timeout(Duration::from_millis(100), duplicate);
         assert!(duplicate.await.expect("should not wait").is_err());
         assert_eq!(calls.load(Ordering::SeqCst), 1);
-        assert!(ns.get_socket(sid).is_err());
+        assert!(ns.get_sockets().is_empty());
 
         release.notify_one();
         assert!(first.await.unwrap().is_ok());
-        assert!(ns.get_socket(sid).is_ok());
+        assert_eq!(ns.get_sockets().len(), 1);
     }
 
     #[tokio::test]
     async fn connect_again_after_socket_removal() {
-        let sid = Sid::new();
+        let conn_id = Sid::new();
         let calls = Arc::new(AtomicUsize::new(0));
         let ns = Namespace::<LocalAdapter>::new(
             Str::from("/"),
@@ -594,20 +557,22 @@ mod tests {
             &(),
             &SocketIoConfig::default(),
         );
-        let esocket = EIoSocket::new_dummy(sid, Box::new(|_, _| ()));
+        let conn = EIoConn::new_dummy(conn_id, Box::new(|_, _| ()));
 
-        assert!(ns.clone().connect(sid, esocket.clone(), None).await.is_ok());
-        let first = ns.get_socket(sid).unwrap();
-        ns.remove_socket(sid);
+        assert!(ns.clone().connect(conn.clone(), None).await.is_ok());
+        let first = conn.data.sockets.get("/").unwrap();
+        first.remove();
 
-        assert!(ns.clone().connect(sid, esocket, None).await.is_ok());
+        assert!(ns.clone().connect(conn.clone(), None).await.is_ok());
         assert_eq!(calls.load(Ordering::SeqCst), 2);
-        assert!(!Arc::ptr_eq(&first, &ns.get_socket(sid).unwrap()));
+        let second = conn.data.sockets.get("/").unwrap();
+        assert!(!Arc::ptr_eq(&first, &second));
+        assert!(Arc::ptr_eq(&second, &ns.get_socket(second.id).unwrap()));
     }
 
     #[tokio::test]
     async fn connect_again_after_rejected_middleware() {
-        let sid = Sid::new();
+        let conn_id = Sid::new();
         let calls = Arc::new(AtomicUsize::new(0));
         let ns = Namespace::<LocalAdapter>::new(
             Str::from("/"),
@@ -624,15 +589,108 @@ mod tests {
             &(),
             &SocketIoConfig::default(),
         );
-        let esocket = EIoSocket::new_dummy(sid, Box::new(|_, _| ()));
+        let conn = EIoConn::new_dummy(conn_id, Box::new(|_, _| ()));
 
-        assert!(
-            ns.clone()
-                .connect(sid, esocket.clone(), None)
-                .await
-                .is_err()
-        );
-        assert!(ns.clone().connect(sid, esocket, None).await.is_ok());
+        assert!(ns.clone().connect(conn.clone(), None).await.is_err());
+        assert!(ns.clone().connect(conn, None).await.is_ok());
         assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    /// A socket whose connect packet cannot be sent never connected to the namespace:
+    /// neither its connect handler nor its disconnect handler are called.
+    #[tokio::test]
+    async fn failed_connect_packet_calls_no_handler() {
+        let conn_id = Sid::new();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let closed = Arc::new(AtomicUsize::new(0));
+        let ns = Namespace::<LocalAdapter>::new(
+            Str::from("/"),
+            {
+                let calls = calls.clone();
+                async move || {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                }
+            }
+            .with({
+                let calls = calls.clone();
+                async move |s: SocketRef| {
+                    s.on_disconnect(async move || {
+                        calls.fetch_add(1, Ordering::SeqCst);
+                    });
+                    Ok::<_, std::io::Error>(())
+                }
+            }),
+            &(),
+            &SocketIoConfig::default(),
+        );
+        let close_fn = {
+            let closed = closed.clone();
+            move |_, reason| {
+                assert!(matches!(
+                    reason,
+                    engineioxide::DisconnectReason::TransportError
+                ));
+                closed.fetch_add(1, Ordering::SeqCst);
+            }
+        };
+        // The packets are never read: the connect packet cannot be sent once the buffer is full.
+        let (conn, _rx) = EIoConn::new_dummy_piped(conn_id, Box::new(close_fn), 1);
+        while conn.emit("full").is_ok() {
+            tokio::task::yield_now().await;
+        }
+
+        assert!(ns.clone().connect(conn.clone(), None).await.is_err());
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        assert!(ns.get_sockets().is_empty());
+        assert!(conn.data.sockets.all().is_empty());
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        assert_eq!(closed.load(Ordering::SeqCst), 1);
+    }
+
+    /// A socket holds its connection, which holds the socket: it must be dropped once removed.
+    #[tokio::test]
+    async fn removed_socket_is_dropped() {
+        let ns = Namespace::<LocalAdapter>::new(
+            Str::from("/"),
+            async |s: SocketRef| s.on_disconnect(async || ()),
+            &(),
+            &SocketIoConfig::default(),
+        );
+        let conn = EIoConn::new_dummy(Sid::new(), Box::new(|_, _| ()));
+        assert!(ns.clone().connect(conn.clone(), None).await.is_ok());
+        let socket = conn.data.sockets.get("/").unwrap();
+        let weak = Arc::downgrade(&socket);
+
+        socket.disconnect_with(DisconnectReason::ClientNSDisconnect);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+
+        assert!(conn.data.sockets.all().is_empty());
+        assert!(ns.get_sockets().is_empty());
+        assert!(weak.upgrade().is_none());
+    }
+
+    /// A socket is not connected in its middlewares: there is nothing to disconnect.
+    #[tokio::test]
+    async fn disconnect_in_middleware_is_ignored() {
+        let conn_id = Sid::new();
+        let ns = Namespace::<LocalAdapter>::new(
+            Str::from("/"),
+            { async || () }.with(async |s: SocketRef| {
+                s.disconnect().unwrap();
+                Ok::<_, std::io::Error>(())
+            }),
+            &(),
+            &SocketIoConfig::default(),
+        );
+        let (conn, mut rx) = EIoConn::new_dummy_piped(conn_id, Box::new(|_, _| ()), 16);
+
+        assert!(ns.clone().connect(conn.clone(), None).await.is_ok());
+        assert!(conn.data.sockets.get("/").unwrap().connected());
+
+        // Only the connect packet is sent.
+        let packet = rx.recv().await.unwrap();
+        assert!(matches!(&packet, engineioxide::Packet::Message(msg) if msg.starts_with('0')));
+        tokio::task::yield_now().await;
+        assert!(rx.try_recv().is_err());
     }
 }

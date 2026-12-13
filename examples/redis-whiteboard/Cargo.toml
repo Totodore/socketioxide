@@ -9,7 +9,7 @@ socketioxide-redis = { path = "../../crates/socketioxide-redis", features = [
     "redis-cluster",
     "fred",
 ] }
-socketioxide = { workspace = true, features = ["tracing", "msgpack"] }
+socketioxide = { workspace = true, features = ["msgpack"] }
 axum.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
 tower-http.workspace = true

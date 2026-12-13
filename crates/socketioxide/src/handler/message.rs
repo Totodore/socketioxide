@@ -98,7 +98,7 @@ where
     H: MessageHandler<A, T>,
     A: Adapter,
 {
-    #[cfg_attr(feature = "tracing", tracing::instrument(level = "trace", skip(self, s), fields(id = ?s.id)))]
+    #[tracing::instrument(level = "trace", skip(self, s), fields(sid = %s.id))]
     #[inline(always)]
     fn call(&self, s: Arc<Socket<A>>, v: Value, ack_id: Option<i64>) {
         self.handler.call(s, v, ack_id);
@@ -199,21 +199,20 @@ macro_rules! impl_async_handler {
             $last: FromMessage<A, M> + Send,
         {
             fn call(&self, s: Arc<Socket<A>>, mut v: Value, ack_id: Option<i64>) {
+                let sid = s.id;
                 $(
                     let $ty = match $ty::from_message_parts(&s, &mut v, &ack_id) {
                         Ok(v) => v,
-                        Err(_e) => {
-                            #[cfg(feature = "tracing")]
-                            tracing::error!("Error while extracting data: {}", _e);
+                        Err(e) => {
+                            tracing::error!(%sid, %e, "error while extracting data");
                             return;
                         },
                     };
                 )*
                 let last = match $last::from_message(s, v, ack_id) {
                     Ok(v) => v,
-                    Err(_e) => {
-                        #[cfg(feature = "tracing")]
-                        tracing::error!("Error while extracting data: {}", _e);
+                    Err(e) => {
+                        tracing::error!(%sid, %e, "error while extracting data");
                         return;
                     },
                 };

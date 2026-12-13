@@ -194,6 +194,8 @@ pub struct StubDriver {
     corrupt_ids: Arc<RwLock<HashSet<i64>>>,
     /// One-shot flag: if true, the next `get_attachment` returns a driver error.
     fail_next_get: Arc<AtomicBool>,
+    /// While true, `listen` returns a driver error.
+    fail_listen: Arc<AtomicBool>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -225,6 +227,7 @@ impl StubDriver {
             fetched_ids: Arc::new(RwLock::new(Vec::new())),
             corrupt_ids: Arc::new(RwLock::new(HashSet::new())),
             fail_next_get: Arc::new(AtomicBool::new(false)),
+            fail_listen: Arc::new(AtomicBool::new(false)),
         };
         (driver, rx, tx1)
     }
@@ -245,6 +248,16 @@ impl StubDriver {
     /// decoder fails. Exercises the silent-drop path.
     pub fn corrupt(&self, id: i64) {
         self.corrupt_ids.write().unwrap().insert(id);
+    }
+    /// Lose the subscription to every channel, like a closed LISTEN connection: the
+    /// notification streams end and the notifications are dropped until `listen` is called again.
+    pub fn lose_subscription(&self) {
+        self.handlers.write().unwrap().clear();
+    }
+    /// While set, `listen` returns a driver error.
+    pub fn fail_listen(&self, fail: bool) {
+        self.fail_listen
+            .store(fail, std::sync::atomic::Ordering::SeqCst);
     }
     /// One-shot: the next `get_attachment` call returns a driver error (triggers the
     /// attachment-resolution-failure path).
@@ -294,6 +307,9 @@ impl Driver for StubDriver {
     }
 
     async fn listen(&self, channels: &[&str]) -> Result<Self::NotificationStream, Self::Error> {
+        if self.fail_listen.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(StubError::Injected);
+        }
         let (tx, rx) = mpsc::channel(255);
         let mut handlers = self.handlers.write().unwrap();
         for chan in channels {
