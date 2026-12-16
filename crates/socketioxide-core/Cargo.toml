@@ -37,7 +37,7 @@ arbitrary = { version = "1.4.2", features = ["derive"] }
 [dev-dependencies]
 serde_json.workspace = true
 rmp-serde.workspace = true
-tokio = { workspace = true, features = ["macros", "rt"] }
+tokio = { workspace = true, features = ["macros", "rt", "test-util"] }
 
 [lints]
 workspace = true

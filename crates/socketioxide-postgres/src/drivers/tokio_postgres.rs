@@ -137,7 +137,7 @@ impl Driver for TokioPostgresDriver {
 
         {
             let mut listeners = self.listeners.write().unwrap();
-            // The adapter listens again to its channels once its stream ended.
+            // remove channels before adding them back to avoid potential duplicates.
             remove_listeners(&mut listeners, channels);
             for channel in channels {
                 listeners.push((channel.to_string(), tx.clone()));
@@ -150,6 +150,7 @@ impl Driver for TokioPostgresDriver {
             .collect();
 
         if let Err(err) = self.client.batch_execute(&query).await {
+            // rollback the channel insertion into the listener map.
             remove_listeners(&mut self.listeners.write().unwrap(), channels);
             return Err(err);
         }

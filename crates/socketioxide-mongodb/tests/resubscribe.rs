@@ -1,4 +1,4 @@
-//! The event stream of the driver is lost when it yields an error or when it ends.
+//! The event stream of the driver is lost when it ends.
 //! The adapter must watch the events again to keep receiving them,
 //! and discover the other nodes again.
 
@@ -48,13 +48,6 @@ macro_rules! spawn_nodes {
 }
 
 #[tokio::test]
-async fn events_are_received_again_after_a_stream_error() {
-    spawn_nodes!(config(), io1, io2, driver1);
-    driver1.fail_streams();
-    wait_both_sockets(&io1).await;
-}
-
-#[tokio::test]
 async fn events_are_received_again_after_the_end_of_the_stream() {
     spawn_nodes!(config(), io1, io2, driver1);
     driver1.end_streams();
@@ -62,14 +55,14 @@ async fn events_are_received_again_after_the_end_of_the_stream() {
 }
 
 #[tokio::test]
-async fn nodes_are_discovered_again_after_a_stream_error() {
+async fn nodes_are_discovered_again_after_the_end_of_the_stream() {
     spawn_nodes!(pruning_config(), io1, io2, driver1);
 
     // The nodes heard nothing from each other for longer than the heartbeat timeout.
     tokio::time::sleep(Duration::from_millis(350)).await;
     assert_eq!(socket_count(&io1).await, 1);
 
-    driver1.fail_streams();
+    driver1.end_streams();
     wait_both_sockets(&io1).await;
 }
 
@@ -77,7 +70,7 @@ async fn nodes_are_discovered_again_after_a_stream_error() {
 async fn watch_is_retried_until_it_succeeds() {
     spawn_nodes!(config(), io1, io2, driver1);
     driver1.fail_watch(true);
-    driver1.fail_streams();
+    driver1.end_streams();
     // Long enough for the first attempts to fail: the responses of the other node are lost.
     tokio::time::sleep(Duration::from_millis(350)).await;
     assert_eq!(socket_count(&io1).await, 1);

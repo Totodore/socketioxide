@@ -92,8 +92,9 @@ use std::{
     borrow::Cow,
     collections::HashMap,
     fmt, future,
+    pin::pin,
     sync::{Arc, Mutex, OnceLock},
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use futures_core::{Stream, future::Future};
@@ -114,8 +115,8 @@ use socketioxide_core::{
             },
             request::RemoteRequestHandler,
             stream::{
-                AckStream, ChanStream, DropStream, ResponseHandlers, insert_response_handler,
-                wait_responses,
+                AckStream, Backoff, ChanStream, DropStream, ReconnectStream, ResponseHandlers,
+                insert_response_handler, wait_responses,
             },
         },
     },
@@ -128,11 +129,6 @@ use drivers::{Driver, Item, ItemHeader};
 /// Drivers are an abstraction over the pub/sub backend used by the adapter.
 /// You can use the provided implementation or implement your own.
 pub mod drivers;
-
-/// The delay before the first attempt to watch again the events of the collection.
-const REWATCH_MIN_DELAY: Duration = Duration::from_millis(100);
-/// The maximum delay between two attempts to watch again the events of the collection.
-const REWATCH_MAX_DELAY: Duration = Duration::from_secs(5);
 
 /// The configuration of the [`MongoDbAdapter`].
 #[derive(Debug, Clone)]
@@ -362,9 +358,29 @@ impl<E: SocketEmitter, D: Driver> CoreAdapter<E> for CustomMongoDbAdapter<E, D> 
     }
 
     fn init(self: Arc<Self>, on_success: impl FnOnce() + Send + 'static) -> Self::InitRes {
+        // The events emitted while the stream was lost are missed, heartbeats included: the
+        // remote nodes might have been pruned from the tracker. A new initial heartbeat makes
+        // every live node say hello again, like at boot. Without it, the requests of this node
+        // would expect no response until the next regular heartbeat of each remote node.
+        let this = self.clone();
+        let resubscribe_fn = move || {
+            let this = this.clone();
+            async move {
+                let stream = this.driver.watch(this.uid, this.local.path()).await?;
+                // Not awaited: the new stream has to be polled to receive the replies.
+                tokio::spawn(async move {
+                    if let Err(err) = this.emit_init_heartbeat().await {
+                        tracing::warn!(%err, "could not emit initial heartbeat after watching again");
+                    }
+                });
+                Ok::<_, D::Error>(stream)
+            }
+        };
+
         let fut = async move {
             let stream = self.driver.watch(self.uid, self.local.path()).await?;
-            let ev_stream_task = tokio::spawn(self.clone().run_ev_stream(stream)).abort_handle();
+            let stream = ReconnectStream::new(stream, resubscribe_fn, Backoff::default());
+            let ev_stream_task = tokio::spawn(self.clone().handle_ev_stream(stream)).abort_handle();
             assert!(
                 self.ev_stream_task.set(ev_stream_task).is_ok(),
                 "Adapter::init should be called only once"
@@ -521,77 +537,31 @@ impl<E: SocketEmitter, D: Driver> CoreAdapter<E> for CustomMongoDbAdapter<E, D> 
 }
 
 impl<E: SocketEmitter, D: Driver> CustomMongoDbAdapter<E, D> {
-    /// Drive the event streams for the whole life of the adapter.
-    ///
-    /// A stream is lost when it yields an error or when it ends (see [`Driver::watch`]): the
-    /// adapter watches the events again, otherwise the node would never receive a request
-    /// or a response again.
-    ///
-    /// Every event emitted in the meantime is lost, heartbeats included: the remote nodes
-    /// might have been pruned from the [`HeartbeatTracker`]. Once the events are watched again,
-    /// a new initial heartbeat is emitted so that every live node says hello again, like at
-    /// boot. Without it, the requests of this node would expect no response until the next
-    /// regular heartbeat of each remote node.
-    async fn run_ev_stream(self: Arc<Self>, mut stream: D::EvStream) {
-        let mut delay = REWATCH_MIN_DELAY;
-        loop {
-            let started_at = Instant::now();
-            self.handle_ev_stream(stream).await;
-            tracing::warn!("event stream lost, watching again");
-
-            // Streams lost right after their creation must not make this loop spin.
-            if started_at.elapsed() > REWATCH_MAX_DELAY {
-                delay = REWATCH_MIN_DELAY;
-            }
-            stream = loop {
-                tokio::time::sleep(delay).await;
-                delay = (delay * 2).min(REWATCH_MAX_DELAY);
-                match self.driver.watch(self.uid, self.local.path()).await {
-                    Ok(stream) => break stream,
-                    Err(err) => tracing::warn!(%err, "could not watch again the events"),
-                }
-            };
-            tracing::info!("watching again the events");
-
-            // Not awaited: the new stream has to be polled to receive the replies.
-            let this = self.clone();
-            tokio::spawn(async move {
-                if let Err(err) = this.emit_init_heartbeat().await {
-                    tracing::warn!(%err, "could not emit initial heartbeat after watching again");
-                }
-            });
-        }
-    }
-
-    /// Drive an event stream until it is lost: it yielded an error or it ended.
-    async fn handle_ev_stream(
-        self: &Arc<Self>,
-        mut stream: impl Stream<Item = Result<Item, D::Error>> + Unpin,
-    ) {
+    /// Handle the events of a stream until it ends.
+    async fn handle_ev_stream(self: Arc<Self>, stream: impl Stream<Item = Item>) {
+        let mut stream = pin!(stream);
         while let Some(item) = stream.next().await {
             match item {
-                Ok(Item {
+                Item {
                     header: ItemHeader::Req { target, .. },
                     data,
                     ..
-                }) if target.is_none_or(|id| id == self.uid) => {
+                } if target.is_none_or(|id| id == self.uid) => {
                     tracing::debug!(?target, "request header");
                     if let Err(e) = self.recv_item(data) {
                         tracing::warn!(%e, "error receiving request from driver");
                     }
                 }
-                Ok(Item {
+                Item {
                     header: ItemHeader::Req { target, .. },
                     ..
-                }) => {
+                } => {
                     tracing::debug!(?target, "receiving request which is not for us, skipping");
                 }
-                Ok(
-                    item @ Item {
-                        header: ItemHeader::Res { request, .. },
-                        ..
-                    },
-                ) => {
+                item @ Item {
+                    header: ItemHeader::Res { request, .. },
+                    ..
+                } => {
                     tracing::trace!(?request, "received response");
                     let handlers = self.responses.lock().unwrap();
                     if let Some(tx) = handlers.get(&request) {
@@ -601,10 +571,6 @@ impl<E: SocketEmitter, D: Driver> CustomMongoDbAdapter<E, D> {
                     } else {
                         tracing::warn!(?request, ?handlers, "could not find req handler");
                     }
-                }
-                Err(e) => {
-                    tracing::warn!(%e, "error receiving event from driver");
-                    return;
                 }
             }
         }
@@ -851,7 +817,7 @@ mod tests {
     struct StubDriver(Mode);
     impl Driver for StubDriver {
         type Error = std::io::Error;
-        type EvStream = futures_util::stream::Empty<Result<Item, Self::Error>>;
+        type EvStream = futures_util::stream::Empty<Item>;
 
         async fn watch(&self, _: Uid, _: &str) -> Result<Self::EvStream, Self::Error> {
             Ok(futures_util::stream::empty())

@@ -122,7 +122,7 @@ fn spawn_inner<const N: usize>(
 
 type ResponseHandlers = Vec<(Uid, mpsc::Sender<Item>)>;
 /// The sending side of the event streams returned by `watch`.
-type StreamHandlers = Vec<(Uid, mpsc::Sender<Result<Item, StubError>>)>;
+type StreamHandlers = Vec<(Uid, mpsc::Sender<Item>)>;
 
 #[derive(Debug, thiserror::Error)]
 pub enum StubError {
@@ -154,14 +154,8 @@ impl StubDriver {
         (driver, rx, tx1)
     }
 
-    /// Make the event streams yield an error, like a change stream that could not be
-    /// resumed: the events are dropped until `watch` is called again.
-    pub fn fail_streams(&self) {
-        for (_, handler) in self.handlers.write().unwrap().drain(..) {
-            handler.try_send(Err(StubError::Injected)).unwrap();
-        }
-    }
-    /// End the event streams: the events are dropped until `watch` is called again.
+    /// End the event streams, like a change stream that could not be resumed:
+    /// the events are dropped until `watch` is called again.
     pub fn end_streams(&self) {
         self.handlers.write().unwrap().clear();
     }
@@ -181,7 +175,7 @@ async fn pipe_handlers(mut rx: mpsc::Receiver<Item>, handlers: Arc<RwLock<Stream
         );
         for (uid, handler) in &*handlers {
             if *uid != item.origin {
-                handler.try_send(Ok(item.clone())).unwrap();
+                handler.try_send(item.clone()).unwrap();
             }
         }
     }
@@ -190,12 +184,12 @@ async fn pipe_handlers(mut rx: mpsc::Receiver<Item>, handlers: Arc<RwLock<Stream
 pin_project_lite::pin_project! {
     pub struct StreamWrapper {
         #[pin]
-        rx: mpsc::Receiver<Result<Item, StubError>>,
+        rx: mpsc::Receiver<Item>,
     }
 }
 
 impl Stream for StreamWrapper {
-    type Item = Result<Item, StubError>;
+    type Item = Item;
 
     fn poll_next(
         self: Pin<&mut Self>,
