@@ -498,9 +498,11 @@ mod tests {
     use bytes::Bytes;
     use futures_util::StreamExt;
     use http::Request;
-    use tokio::io::DuplexStream;
+    use http_body_util::BodyExt;
+    use tokio::{io::DuplexStream, sync::oneshot};
 
     use super::*;
+    use crate::transport::polling;
 
     const TIMEOUT: Duration = Duration::from_secs(1);
 
@@ -553,6 +555,115 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(msg, Message::text("4hello"));
+    }
+
+    fn polling_session() -> (Arc<EngineIo<StubHandler>>, Arc<Socket<()>>) {
+        let engine = Arc::new(EngineIo::new(
+            Arc::new(StubHandler),
+            EngineIoConfig::default(),
+        ));
+        let socket = engine.create_session(
+            ProtocolVersion::V4,
+            TransportType::Polling,
+            Request::<()>::default().into_parts().0,
+            false,
+        );
+        (engine, socket)
+    }
+
+    type PollResult = Result<Response<ResponseBody<http_body_util::Empty<Bytes>>>, Error>;
+
+    /// Starts a polling request and pauses it just before it tries to take the lock.
+    /// It goes on when the returned sender is used.
+    async fn paused_poll(
+        engine: &Arc<EngineIo<StubHandler>>,
+        sid: Sid,
+    ) -> (tokio::task::JoinHandle<PollResult>, oneshot::Sender<()>) {
+        let (paused_tx, paused_rx) = oneshot::channel();
+        let (resume_tx, resume_rx) = oneshot::channel();
+        polling::test_hook::set_before_lock(async move {
+            paused_tx.send(()).unwrap();
+            resume_rx.await.ok();
+        });
+        let poll = tokio::spawn(polling::polling_req(
+            engine.clone(),
+            ProtocolVersion::V4,
+            sid,
+        ));
+        paused_rx.await.unwrap();
+        (poll, resume_tx)
+    }
+
+    async fn wait_for_lock(socket: &Socket<()>) {
+        while socket.internal_rx.try_lock().is_ok() {
+            tokio::task::yield_now().await;
+        }
+    }
+
+    async fn noop_body(res: PollResult) -> String {
+        let res = res.expect("the polling request should not fail");
+        assert_eq!(res.status(), StatusCode::OK);
+        let body = res.into_body().collect().await.unwrap().to_bytes();
+        String::from_utf8(body.to_vec()).unwrap()
+    }
+
+    /// The client sends the probe and the upgrade packet.
+    async fn finish_upgrade(client: &mut WebSocketStream<DuplexStream>) {
+        client.send(Message::text("2probe")).await.unwrap();
+        let msg = tokio::time::timeout(TIMEOUT, client.next()).await.unwrap();
+        assert_eq!(msg.unwrap().unwrap(), Message::text("3probe"));
+        client.send(Message::text("5")).await.unwrap();
+    }
+
+    /// A polling request that passed its checks just before an upgrade started must not close
+    /// the session when it then finds the lock held by the upgrade.
+    #[tokio::test]
+    async fn polling_request_racing_the_start_of_an_upgrade_gets_a_noop() {
+        let (engine, socket) = polling_session();
+        let (poll, resume) = paused_poll(&engine, socket.id).await;
+
+        let (mut server, mut client) = ws_pair().await;
+        let upgrading = socket.clone();
+        let upgrade = tokio::spawn(async move {
+            upgrade_handshake::<StubHandler, _>(&upgrading, &mut server).await
+        });
+        wait_for_lock(&socket).await;
+
+        resume.send(()).unwrap();
+        let res = tokio::time::timeout(TIMEOUT, poll).await.unwrap().unwrap();
+        assert_eq!(noop_body(res).await, "6");
+        assert!(engine.get_socket(socket.id).is_some());
+
+        finish_upgrade(&mut client).await;
+        let res = tokio::time::timeout(TIMEOUT, upgrade).await.unwrap();
+        res.unwrap().expect("the upgrade should succeed");
+        assert!(socket.is_ws());
+    }
+
+    /// A polling request that passed its checks before an upgrade, and that tries the lock once
+    /// the upgrade is done and the websocket writer holds it, must not close the session.
+    #[tokio::test]
+    async fn polling_request_racing_a_whole_upgrade_gets_a_noop() {
+        let (engine, socket) = polling_session();
+        let (poll, resume) = paused_poll(&engine, socket.id).await;
+
+        let (mut server, mut client) = ws_pair().await;
+        let upgrading = socket.clone();
+        let upgrade = tokio::spawn(async move {
+            upgrade_handshake::<StubHandler, _>(&upgrading, &mut server)
+                .await
+                .map(|_| server)
+        });
+        finish_upgrade(&mut client).await;
+        let server = tokio::time::timeout(TIMEOUT, upgrade).await.unwrap();
+        let (tx, _rx) = server.unwrap().unwrap().split();
+        tokio::spawn(forward_to_socket::<StubHandler, _>(socket.clone(), tx));
+        wait_for_lock(&socket).await;
+
+        resume.send(()).unwrap();
+        let res = tokio::time::timeout(TIMEOUT, poll).await.unwrap().unwrap();
+        assert_eq!(noop_body(res).await, "6");
+        assert!(engine.get_socket(socket.id).is_some());
     }
 
     #[tokio::test]
