@@ -358,10 +358,23 @@ impl<E: SocketEmitter, D: Driver> CoreAdapter<E> for CustomMongoDbAdapter<E, D> 
     }
 
     fn init(self: Arc<Self>, on_success: impl FnOnce() + Send + 'static) -> Self::InitRes {
+        // The events emitted while the stream was lost are missed, heartbeats included: the
+        // remote nodes might have been pruned from the tracker. A new initial heartbeat makes
+        // every live node say hello again, like at boot. Without it, the requests of this node
+        // would expect no response until the next regular heartbeat of each remote node.
         let this = self.clone();
         let resubscribe_fn = move || {
             let this = this.clone();
-            async move { this.driver.watch(this.uid, this.local.path()).await }
+            async move {
+                let stream = this.driver.watch(this.uid, this.local.path()).await?;
+                // Not awaited: the new stream has to be polled to receive the replies.
+                tokio::spawn(async move {
+                    if let Err(err) = this.emit_init_heartbeat().await {
+                        tracing::warn!(%err, "could not emit initial heartbeat after watching again");
+                    }
+                });
+                Ok::<_, D::Error>(stream)
+            }
         };
 
         let fut = async move {

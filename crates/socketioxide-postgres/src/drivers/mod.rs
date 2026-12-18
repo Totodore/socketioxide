@@ -37,7 +37,8 @@ pub trait Driver: Clone + Send + Sync + 'static {
     ///
     /// The stream must end when the subscription is lost, for instance when the connection
     /// used to listen is closed. The driver must not subscribe again by itself behind the
-    /// same stream. The adapter implementation will automatically do it.
+    /// same stream. The adapter implementation will automatically do it, and then discover
+    /// the other nodes again.
     fn listen(
         &self,
         channels: &[&str],

@@ -390,10 +390,23 @@ impl<E: SocketEmitter, D: Driver> CoreAdapter<E> for CustomPostgresAdapter<E, D>
     }
 
     fn init(self: Arc<Self>, on_success: impl FnOnce() + Send + 'static) -> Self::InitRes {
+        // The notifications sent while the stream was lost are missed, heartbeats included: the
+        // remote nodes might have been pruned from the tracker. A new initial heartbeat makes
+        // every live node say hello again, like at boot. Without it, the requests of this node
+        // would expect no response until the next regular heartbeat of each remote node.
         let this = self.clone();
         let resubscribe_fn = move || {
             let this = this.clone();
-            async move { this.driver.listen(&this.channels()).await }
+            async move {
+                let stream = this.driver.listen(&this.channels()).await?;
+                // Not awaited: the new stream has to be polled to receive the replies.
+                tokio::spawn(async move {
+                    if let Err(err) = this.emit_init_heartbeat().await {
+                        tracing::warn!(%err, "could not emit initial heartbeat after subscribing again");
+                    }
+                });
+                Ok::<_, D::Error>(stream)
+            }
         };
 
         let fut = async move {
