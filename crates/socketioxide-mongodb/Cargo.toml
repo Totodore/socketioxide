@@ -1,12 +1,11 @@
 [package]
 name = "socketioxide-mongodb"
 description = "MongoDB adapter for socketioxide"
-version = "0.1.5"
+version = "0.2.0"
 edition.workspace = true
 rust-version.workspace = true
 authors.workspace = true
 repository.workspace = true
-homepage.workspace = true
 keywords.workspace = true
 categories.workspace = true
 license.workspace = true
@@ -18,7 +17,7 @@ ttl-index = ["dep:bson"]
 default = ["mongodb", "ttl-index"]
 
 [dependencies]
-socketioxide-core = { version = "0.20", path = "../socketioxide-core", features = [
+socketioxide-core = { version = "0.21", path = "../socketioxide-core", features = [
     "remote-adapter",
 ] }
 futures-core.workspace = true
@@ -51,7 +50,6 @@ tokio = { workspace = true, features = [
     "rt-multi-thread",
 ] }
 socketioxide = { path = "../socketioxide", features = [
-    "tracing",
     "__test_harness",
 ] }
 engineioxide = { path = "../engineioxide" }

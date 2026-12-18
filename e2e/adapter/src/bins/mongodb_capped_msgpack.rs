@@ -5,6 +5,7 @@ use socketioxide_mongodb::drivers::mongodb::mongodb_client as mongodb;
 use socketioxide_mongodb::{
     MessageExpirationStrategy, MongoDbAdapter, MongoDbAdapterConfig, MongoDbAdapterCtr,
 };
+use std::time::Duration;
 use tokio::net::TcpListener;
 use tracing::{Level, info};
 use tracing_subscriber::FmtSubscriber;
@@ -25,7 +26,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let strategy = MessageExpirationStrategy::CappedCollection(100_000_000); // 100MB
     let config = MongoDbAdapterConfig::new()
         .with_expiration_strategy(strategy)
-        .with_collection(collection);
+        .with_collection(collection)
+        .with_hb_interval(Duration::from_secs(1))
+        .with_hb_timeout(Duration::from_secs(5));
     let adapter =
         MongoDbAdapterCtr::new_with_mongodb_config(client.database("test"), config).await?;
     let (svc, io) = SocketIo::builder()
@@ -33,7 +36,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .with_parser(socketioxide::ParserConfig::msgpack())
         .build_svc();
 
-    io.ns("/", adapter_e2e::handler).await.unwrap();
+    io.ns("/", adapter_e2e::mongodb_utils::handler)
+        .await
+        .unwrap();
 
     info!("Starting server with v5 protocol");
     let port: u16 = std::env::var("PORT")

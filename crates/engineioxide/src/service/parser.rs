@@ -60,13 +60,11 @@ where
             ..
         }) => ResponseFuture::ready(ws::new_req(engine, protocol, sid, req)),
         Err(e) => {
-            #[cfg(feature = "tracing")]
-            tracing::debug!("error parsing request: {:?}", e);
+            tracing::debug!(?e, "error parsing request");
             ResponseFuture::ready(Ok(e.into()))
         }
-        _req => {
-            #[cfg(feature = "tracing")]
-            tracing::debug!("invalid request: {:?}", _req);
+        req => {
+            tracing::debug!(?req, "invalid request");
             ResponseFuture::empty_response(400)
         }
     }

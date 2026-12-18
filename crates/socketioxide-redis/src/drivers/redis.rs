@@ -63,7 +63,7 @@ fn handle_msg(msg: PushInfo, handlers: Arc<RwLock<HandlerMap>>) {
         Ok(Some((chan, msg))) => {
             if let Some(tx) = handlers.read().unwrap().get(&chan) {
                 if let Err(e) = tx.try_send((chan, msg)) {
-                    tracing::warn!("redis pubsub channel full {e}");
+                    tracing::warn!(%e, "redis pubsub channel full");
                 }
             } else {
                 tracing::warn!(chan, "no handler for channel");
@@ -71,7 +71,7 @@ fn handle_msg(msg: PushInfo, handlers: Arc<RwLock<HandlerMap>>) {
         }
         Ok(_) => {}
         Err(e) => {
-            tracing::error!("error reading message from redis: {e}");
+            tracing::error!(%e, "error reading message from redis");
         }
     }
 }

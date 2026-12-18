@@ -5,7 +5,7 @@ use std::sync::Arc;
 use crate::{
     SendError, SocketError, SocketIo,
     adapter::{Adapter, LocalAdapter},
-    handler::{FromConnectParts, FromDisconnectParts, FromMessageParts},
+    handler::{DisconnectHandler, FromConnectParts, FromDisconnectParts, FromMessageParts},
     socket::{DisconnectReason, Socket},
 };
 use serde::Serialize;
@@ -74,6 +74,18 @@ impl<A: Adapter> SocketRef<A> {
     pub fn disconnect(self) -> Result<(), SocketError> {
         self.0.disconnect()
     }
+
+    /// Register a [`DisconnectHandler`] for this socket.
+    ///
+    /// See [`Socket::on_disconnect`] for more details.
+    #[inline(always)]
+    pub fn on_disconnect<C, T>(&self, callback: C)
+    where
+        C: DisconnectHandler<A, T> + Send + Sync + 'static,
+        T: Send + Sync + 'static,
+    {
+        self.0.on_disconnect(callback)
+    }
 }
 impl<A: Adapter> fmt::Debug for SocketRef<A> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -112,8 +124,7 @@ impl<A: Adapter> AckSender<A> {
             let permit = match self.socket.reserve() {
                 Ok(permit) => permit,
                 Err(e) => {
-                    #[cfg(feature = "tracing")]
-                    tracing::debug!("sending error during emit message: {e:?}");
+                    tracing::debug!(sid = %self.socket.id, ?e, "sending error during ack message");
                     return Err(SendError::Socket(e));
                 }
             };

@@ -31,7 +31,6 @@ fn try_poll_packet(
     if let Some(packets) = rx.as_mut().peek().now_or_never().flatten() {
         let size = packets.iter().map(|p| p.get_size_hint(b64)).sum::<usize>();
         if (payload_len + size) as u64 > max_payload {
-            #[cfg(feature = "tracing")]
             tracing::debug!("payload too big, stopping encoding for this payload");
             return None;
         }
@@ -39,8 +38,7 @@ fn try_poll_packet(
 
     let packets = rx.next().now_or_never().flatten();
 
-    #[cfg(feature = "tracing")]
-    tracing::debug!("sending packet: {:?}", packets);
+    tracing::debug!(?packets, "sending packets");
     packets
 }
 
@@ -49,8 +47,7 @@ fn try_poll_packet(
 async fn poll_packet(mut rx: Pin<&mut Peekable<impl Stream<Item = PacketBuf>>>) -> PacketBuf {
     let packet = rx.next().await.unwrap_or(smallvec![]); // if the channel is closed yield an empty packet
 
-    #[cfg(feature = "tracing")]
-    tracing::debug!("sending packet: {:?}", packet);
+    tracing::debug!(?packet, "sending packet");
     packet
 }
 
@@ -62,7 +59,6 @@ pub async fn v4_encoder(
 ) -> Payload {
     use crate::payload::PACKET_SEPARATOR_V4;
 
-    #[cfg(feature = "tracing")]
     tracing::debug!("encoding payload with v4 encoder");
     let mut data: String = String::new();
 
@@ -168,7 +164,6 @@ pub async fn v3_binary_encoder(
     // number of digits of the max packet size, used to approximate the payload size
     let max_packet_size_len = max_payload.checked_ilog10().unwrap_or(0) as usize + 1;
 
-    #[cfg(feature = "tracing")]
     tracing::debug!("encoding payload with v3 binary encoder");
     // buffer all packets to find if there is binary packets
     let mut has_binary = false;
@@ -209,8 +204,7 @@ pub async fn v3_binary_encoder(
         }
     }
 
-    #[cfg(feature = "tracing")]
-    tracing::debug!("sending packet: {:?}", &data);
+    tracing::debug!(?data, "sending payload");
     Payload::new(data.freeze(), has_binary)
 }
 
@@ -223,7 +217,6 @@ pub async fn v3_string_encoder(
 ) -> Payload {
     let mut data = bytes::BytesMut::new();
 
-    #[cfg(feature = "tracing")]
     tracing::debug!("encoding payload with v3 string encoder");
 
     const PUNCTUATION_LEN: usize = 2;

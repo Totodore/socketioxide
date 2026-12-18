@@ -10,13 +10,10 @@ use std::{fmt, future::Future, sync::Arc};
 use futures_util::StreamExt;
 use serde::Serialize;
 
+use super::remote_packet::{RequestIn, RequestTypeIn, Response, ResponseType};
 use crate::{
     Sid, Uid,
-    adapter::{
-        BroadcastOptions, CoreLocalAdapter, Room, SocketEmitter,
-        errors::AdapterError,
-        remote_packet::{RequestIn, RequestTypeIn, Response, ResponseType},
-    },
+    adapter::{BroadcastOptions, CoreLocalAdapter, Room, SocketEmitter, errors::AdapterError},
     packet::Packet,
 };
 
@@ -94,8 +91,8 @@ pub trait RemoteRequestHandler<E: SocketEmitter>: Send + Sync + 'static {
             tracing::warn!(
                 %node_id,
                 ?ns,
-                "remote request broadcast handler: {:?}",
-                e
+                ?e,
+                "remote request broadcast handler error"
             );
         }
     }
@@ -108,8 +105,8 @@ pub trait RemoteRequestHandler<E: SocketEmitter>: Send + Sync + 'static {
             tracing::warn!(
                 %node_id,
                 ?ns,
-                "remote request disconnect sockets handler: {:?}",
-                e
+                ?e,
+                "remote request disconnect sockets handler error"
             );
         }
     }
@@ -133,8 +130,8 @@ pub trait RemoteRequestHandler<E: SocketEmitter>: Send + Sync + 'static {
                 tracing::warn!(
                     %node_id,
                     ?ns,
-                    "remote request broadcast with ack handler errors: {:?}",
-                    err
+                    ?err,
+                    "remote request broadcast with ack handler error"
                 );
             };
             // First send the count of expected acks to the server that sent the request.
@@ -175,7 +172,7 @@ pub trait RemoteRequestHandler<E: SocketEmitter>: Send + Sync + 'static {
         let uid = self.local().server_id();
         tokio::spawn(async move {
             if let Err(err) = fut.await {
-                tracing::warn!(?uid, ?ns, "remote request rooms handler: {:?}", err);
+                tracing::warn!(?uid, ?ns, ?err, "remote request rooms handler error");
             }
         });
     }
@@ -202,7 +199,12 @@ pub trait RemoteRequestHandler<E: SocketEmitter>: Send + Sync + 'static {
         let uid = self.local().server_id();
         tokio::spawn(async move {
             if let Err(err) = fut.await {
-                tracing::warn!(?uid, ?ns, "remote request fetch sockets handler: {:?}", err);
+                tracing::warn!(
+                    ?uid,
+                    ?ns,
+                    ?err,
+                    "remote request fetch sockets handler error"
+                );
             }
         });
     }

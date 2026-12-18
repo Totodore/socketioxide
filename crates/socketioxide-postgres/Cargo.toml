@@ -1,12 +1,11 @@
 [package]
 name = "socketioxide-postgres"
 description = "PostgreSQL adapter for socketioxide"
-version = "0.2.0"
+version = "0.3.0"
 edition.workspace = true
 rust-version.workspace = true
 authors.workspace = true
 repository.workspace = true
-homepage.workspace = true
 keywords.workspace = true
 categories.workspace = true
 license.workspace = true
@@ -18,7 +17,7 @@ tokio-postgres = ["dep:tokio-postgres"]
 default = ["sqlx"]
 
 [dependencies]
-socketioxide-core = { version = "0.20", path = "../socketioxide-core", features = [
+socketioxide-core = { version = "0.21", path = "../socketioxide-core", features = [
     "remote-adapter",
 ] }
 futures-core.workspace = true
@@ -52,7 +51,6 @@ tokio = { workspace = true, features = [
 ] }
 engineioxide = { path = "../engineioxide" }
 socketioxide = { path = "../socketioxide", features = [
-    "tracing",
     "__test_harness",
 ] }
 tracing-subscriber.workspace = true

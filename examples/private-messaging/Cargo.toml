@@ -8,7 +8,6 @@ edition = "2021"
 socketioxide = { workspace = true, features = [
     "extensions",
     "state",
-    "tracing",
 ] }
 axum.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }

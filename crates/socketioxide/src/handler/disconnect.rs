@@ -74,7 +74,7 @@ where
     H: DisconnectHandler<A, T> + Send + Sync + 'static,
     T: Send + Sync + 'static,
 {
-    #[cfg_attr(feature = "tracing", tracing::instrument(level = "trace", skip(self, s, defer), fields(id = ?s.id)))]
+    #[tracing::instrument(level = "trace", skip(self, s, defer), fields(sid = %s.id))]
     #[inline(always)]
     fn call_with_defer(
         &self,
@@ -159,9 +159,8 @@ macro_rules! impl_handler_async {
                 $(
                     let $ty = match $ty::from_disconnect_parts(&s, reason) {
                         Ok(v) => v,
-                        Err(_e) => {
-                            #[cfg(feature = "tracing")]
-                            tracing::error!("Error while extracting data: {}", _e);
+                        Err(e) => {
+                            tracing::error!(sid = %s.id, %e, "error while extracting data");
                             return;
                         },
                     };

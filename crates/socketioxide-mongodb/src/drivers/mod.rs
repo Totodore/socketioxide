@@ -95,7 +95,7 @@ pub trait Driver: Clone + Send + Sync + 'static {
     /// The error type for the driver.
     type Error: std::error::Error + Send + 'static;
     /// The event stream returned by the [`Driver::watch`] method.
-    type EvStream: Stream<Item = Result<Item, Self::Error>> + Unpin + Send + 'static;
+    type EvStream: Stream<Item = Item> + Unpin + Send + 'static;
 
     /// Watch for document insertions on the collection. This should be implemented by change streams
     /// but could be implemented by anything else.
@@ -104,6 +104,10 @@ pub trait Driver: Clone + Send + Sync + 'static {
     /// It must pass events that originate from our server and if the target is set it should pass events
     /// sent for us. Here is the corresponding filter:
     /// `origin != self.uid && (target == null || target == self.uid)`.
+    ///
+    /// The stream must end when events are lost, for instance when the connection is closed:
+    /// it is then re-opened by a new `watch` call. An event that cannot be decoded should
+    /// be skipped.
     fn watch(
         &self,
         server_id: Uid,
