@@ -1,3 +1,10 @@
+# socketioxide 0.19.2
+* fix: with the protocol v5, each socket now has an id of its own in each namespace, instead of the id of its
+engine.io connection, like in the official implementation. Do not rely on `socket.id` being the same across
+namespaces [#847](https://github.com/Totodore/socketioxide/pull/847), closes [#117](https://github.com/Totodore/socketioxide/issues/117).
+* fix: an event received while a socket is in its connect middlewares no longer reaches a handler registered by them,
+and a socket whose connection ends during its connect middlewares never joins its namespace [#847](https://github.com/Totodore/socketioxide/pull/847).
+
 # socketioxide 0.19.1
 * 0.19.0 was published without the changes of [#843](https://github.com/Totodore/socketioxide/pull/843) and is yanked. Upgrade from 0.18 directly to 0.19.1.
 * feat(*breaking*): add a `DisconnectReason::ForcedServerClose` variant, for a connection forcefully closed by the server [#843](https://github.com/Totodore/socketioxide/pull/843).

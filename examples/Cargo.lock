@@ -3755,7 +3755,7 @@ dependencies = [
 
 [[package]]
 name = "socketioxide"
-version = "0.19.1"
+version = "0.19.2"
 dependencies = [
  "bytes",
  "engineioxide",
@@ -3780,7 +3780,7 @@ dependencies = [
 
 [[package]]
 name = "socketioxide-core"
-version = "0.21.0"
+version = "0.21.1"
 dependencies = [
  "arbitrary",
  "bytes",
@@ -3797,7 +3797,7 @@ dependencies = [
 
 [[package]]
 name = "socketioxide-mongodb"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "bson 3.1.0",
  "futures-core",
@@ -3837,7 +3837,7 @@ dependencies = [
 
 [[package]]
 name = "socketioxide-postgres"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "futures-core",
  "futures-util",

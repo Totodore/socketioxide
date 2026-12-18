@@ -1,3 +1,12 @@
+# socketioxide-mongodb 0.3.0
+* fix: the adapter never watched the collection again once the change stream was lost, for example after an outage longer
+than the server selection timeout. It now watches it again with an exponential backoff [#850](https://github.com/Totodore/socketioxide/pull/850).
+* fix: after watching again, the adapter emits a new initial heartbeat to discover the other nodes. Until then,
+`broadcast_with_ack`, `fetch_sockets` and `rooms` silently returned local results only [#851](https://github.com/Totodore/socketioxide/pull/851), closes [#833](https://github.com/Totodore/socketioxide/issues/833).
+* fix(*breaking*): `Driver::EvStream` now yields `Item` instead of `Result<Item, Self::Error>`. The stream must end
+when events are lost, and an event that cannot be decoded should be skipped. Only custom drivers are affected [#850](https://github.com/Totodore/socketioxide/pull/850).
+* deps: bump `socketioxide-core` to 0.21.1
+
 # socketioxide-mongodb 0.2.0
 * refactor: the operations forwarded to the other nodes come from the `RemoteOperations` trait of `socketioxide-core`.
 `InitRes` is now an alias of `socketioxide_core::adapter::remote::InitRes` [#824](https://github.com/Totodore/socketioxide/pull/824).

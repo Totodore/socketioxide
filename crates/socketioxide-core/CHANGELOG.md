@@ -1,3 +1,12 @@
+# socketioxide-core 0.21.1
+* fix: the heartbeat loop of the remote adapters stopped for good after a heartbeat that could not be emitted, and the
+other nodes then pruned the node. It now keeps running. `heartbeat_loop` returns `()` instead of a `Result`:
+this is a breaking change shipped in a patch, only code that uses its result directly is affected [#849](https://github.com/Totodore/socketioxide/pull/849).
+* feat: add `adapter::remote::stream::ReconnectStream` and `Backoff`, to get a new stream, with an exponential backoff,
+each time the current one ends [#850](https://github.com/Totodore/socketioxide/pull/850).
+* fix: a node now replies to an `InitHeartbeat` even if its origin is already known, so a node that lost the messages
+of the cluster for a while discovers the live nodes again [#851](https://github.com/Totodore/socketioxide/pull/851).
+
 # socketioxide-core 0.21.0
 * refactor(*breaking*): the remote adapter modules `heartbeat`, `remote_packet`, `request` and `stream` moved from
 `adapter` to `adapter::remote`. The new `adapter::remote::operations::RemoteOperations` trait provides the operations

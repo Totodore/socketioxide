@@ -1,3 +1,12 @@
+# socketioxide-postgres 0.4.0
+* fix: the adapter never listened again once the notification stream was lost, for example when PostgreSQL restarted.
+It now listens again with an exponential backoff [#850](https://github.com/Totodore/socketioxide/pull/850).
+* fix: after listening again, the adapter emits a new initial heartbeat to discover the other nodes. Until then,
+`broadcast_with_ack`, `fetch_sockets` and `rooms` silently returned local results only [#851](https://github.com/Totodore/socketioxide/pull/851), closes [#833](https://github.com/Totodore/socketioxide/issues/833).
+* fix(*breaking*): the stream returned by `Driver::listen` must now end when the subscription is lost, and the driver
+must not subscribe again by itself behind it. Only custom drivers are affected [#850](https://github.com/Totodore/socketioxide/pull/850).
+* deps: bump `socketioxide-core` to 0.21.1
+
 # socketioxide-postgres 0.3.0
 * refactor: the operations forwarded to the other nodes come from the `RemoteOperations` trait of `socketioxide-core`.
 `InitRes` is now an alias of `socketioxide_core::adapter::remote::InitRes` [#824](https://github.com/Totodore/socketioxide/pull/824).
