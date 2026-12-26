@@ -168,7 +168,11 @@ where
         tracing::debug!(sid = %socket.id, "new websocket connection");
 
         let mut ws = ws_init().await;
-        init_handshake(socket.id, &mut ws, &engine.config).await?;
+        if let Err(e) = init_handshake(socket.id, &mut ws, &engine.config).await {
+            // The heartbeat is not running yet, nothing else would close the session.
+            engine.close_session(socket.id, DisconnectReason::TransportError);
+            return Err(e);
+        }
         socket
             .clone()
             .spawn_heartbeat(engine.config.ping_interval, engine.config.ping_timeout);
