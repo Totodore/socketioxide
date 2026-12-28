@@ -159,6 +159,10 @@ jobs:
     strategy:
       matrix:
         engineio-version: [v3, v4]
+        compression: [none, ws-deflate]
+    env:
+      E2E_WS_DEFLATE: ${{ matrix.compression == 'ws-deflate' }}
+      FEATURES: ${{ matrix.engineio-version }}${{ matrix.compression == 'ws-deflate' && ',ws-deflate' || '' }}
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
@@ -178,8 +182,9 @@ jobs:
       - name: Install deps & run tests
         run: |
           cd e2e/engineioxide/test-suites && npm install && cd ../../..
-          cargo build -p engineioxide-e2e --bin engineioxide-e2e -F ${{ matrix.engineio-version }} -r
-          cargo run -p engineioxide-e2e --bin engineioxide-e2e -F ${{ matrix.engineio-version }} -r > server.txt && sleep 1 & \
+          cargo build -p engineioxide-e2e --bin engineioxide-e2e -F $FEATURES -r
+          target/release/engineioxide-e2e > server.txt &
+          timeout 30 bash -c 'until (echo > /dev/tcp/127.0.0.1/3000) 2>/dev/null; do sleep 0.1; done'
           node --test --test-reporter=spec --experimental-strip-types e2e/engineioxide/test-suites/${{ matrix.engineio-version }}.ts > client.txt
       - name: Server output
         if: always()
@@ -194,6 +199,10 @@ jobs:
     strategy:
       matrix:
         socketio-version: [v4, v5, v5-msgpack]
+        compression: [none, ws-deflate]
+    env:
+      E2E_WS_DEFLATE: ${{ matrix.compression == 'ws-deflate' }}
+      DEFLATE_FEATURE: ${{ matrix.compression == 'ws-deflate' && 'ws-deflate' || '' }}
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
@@ -214,8 +223,9 @@ jobs:
           PARSER=$(echo ${{ matrix.socketio-version }} | cut -d'-' -f2 -s)
           VERSION=$(echo ${{ matrix.socketio-version }} | cut -d'-' -f1)
           cd e2e/socketioxide/test-suites && npm install && cd ../../..
-          cargo build -p socketioxide-e2e --bin socketioxide-e2e -F $VERSION,$PARSER -r
-          cargo run -p socketioxide-e2e --bin socketioxide-e2e -F $VERSION,$PARSER -r > server.txt && sleep 1 & \
+          cargo build -p socketioxide-e2e --bin socketioxide-e2e -F $VERSION,$PARSER,$DEFLATE_FEATURE -r
+          target/release/socketioxide-e2e > server.txt &
+          timeout 30 bash -c 'until (echo > /dev/tcp/127.0.0.1/3000) 2>/dev/null; do sleep 0.1; done'
           node --test --test-reporter=spec --experimental-strip-types e2e/socketioxide/test-suites/${{ matrix.socketio-version }}.ts > client.txt
       - name: Server output
         if: always()
