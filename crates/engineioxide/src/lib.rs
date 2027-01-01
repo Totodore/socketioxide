@@ -8,6 +8,9 @@ pub use socket::{DisconnectReason, Socket};
 #[doc(hidden)]
 #[cfg(feature = "__test_harness")]
 pub use engineioxide_core::{OpenPacket, Packet, PacketParseError};
+#[doc(hidden)]
+#[cfg(all(feature = "ws-deflate", feature = "__test_harness"))]
+pub use transport::ws_echo::echo_req as ws_echo_req;
 
 pub mod config;
 pub mod handler;

@@ -234,6 +234,30 @@ jobs:
         if: always()
         run: cat client.txt
 
+  autobahn:
+    runs-on: ubuntu-latest
+    needs: [test]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/bin/
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: ${{ runner.os }}-cargo-${{ hashFiles('Cargo.lock') }}-release
+      - name: Run the permessage-deflate sections of the Autobahn test suite
+        run: e2e/engineioxide/autobahn/run.sh
+      - name: Upload reports
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: autobahn-reports
+          path: e2e/engineioxide/autobahn/reports
+
   adapter:
     runs-on: ubuntu-latest
     needs: [socket_io, engine_io]
@@ -274,7 +298,7 @@ jobs:
     runs-on: ubuntu-latest
     if: always()
     needs:
-      [adapter, feature_set, format, udeps, msrv, examples, clippy]
+      [adapter, autobahn, feature_set, format, udeps, msrv, examples, clippy]
     steps:
       - uses: re-actors/alls-green@release/v1
         with:

@@ -1,0 +1,10 @@
+{
+  "outdir": "/autobahn/reports",
+  "servers": [
+    { "agent": "default", "url": "ws://127.0.0.1:9001" },
+    { "agent": "restricted", "url": "ws://127.0.0.1:9002" }
+  ],
+  "cases": ["12.*", "13.*"],
+  "exclude-cases": [],
+  "exclude-agent-cases": {}
+}

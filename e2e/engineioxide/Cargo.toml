@@ -24,10 +24,16 @@ serde_json.workspace = true
 name = "engineioxide-e2e"
 path = "engineioxide.rs"
 
+[[bin]]
+name = "engineioxide-ws-echo"
+path = "ws_echo.rs"
+required-features = ["ws-echo"]
+
 [features]
 v3 = ["engineioxide/v3"]
 v4 = []
 ws-deflate = ["engineioxide/ws-deflate"]
+ws-echo = ["engineioxide/ws-deflate", "engineioxide/__test_harness"]
 
 [lints]
 workspace = true

@@ -41,7 +41,7 @@ use super::ws_deflate;
 type WsSink<S> = SplitSink<WebSocketStream<S>, Message>;
 
 /// Create a response for websocket upgrade
-fn ws_response<B>(
+pub(super) fn ws_response<B>(
     ws_key: &HeaderValue,
     extensions: Option<HeaderValue>,
 ) -> Response<ResponseBody<B>> {
@@ -59,6 +59,14 @@ fn ws_response<B>(
         response = response.header(http::header::SEC_WEBSOCKET_EXTENSIONS, extensions);
     }
     response.body(ResponseBody::empty_response()).unwrap() // we are only using constants
+}
+
+/// The config of the websocket protocol for a connection.
+pub(super) fn ws_config(config: &EngineIoConfig) -> WebSocketConfig {
+    WebSocketConfig::default()
+        .read_buffer_size(config.ws_read_buffer_size)
+        .max_message_size(Some(config.ws_max_message_size))
+        .max_frame_size(Some(config.ws_max_frame_size))
 }
 
 /// Upgrade a websocket request to create a websocket connection.
@@ -179,11 +187,7 @@ where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     Tx: Sink<Message, Error = tungstenite::Error> + Unpin + Send + 'static,
 {
-    let ws_config = WebSocketConfig::default()
-        .read_buffer_size(engine.config.ws_read_buffer_size)
-        .max_message_size(Some(engine.config.ws_max_message_size))
-        .max_frame_size(Some(engine.config.ws_max_frame_size));
-
+    let ws_config = ws_config(&engine.config);
     let ws_init = move || WebSocketStream::from_raw_socket(conn, Role::Server, Some(ws_config));
     let (socket, ws) = if let Some(sid) = sid {
         match engine.get_socket(sid) {
