@@ -431,29 +431,29 @@ impl<S> InflateStream<S> {
             && len <= self.max_frame_size as u64
     }
 
-    /// Looks at the frame at the start of the input. Nothing is done if more data is needed.
-    fn next_frame(&mut self) {
+    /// Looks at the frame at the start of the input. Returns `false` if more data is needed.
+    fn next_frame(&mut self) -> bool {
         let mut cursor = Cursor::new(&self.input[..]);
         let (header, len) = match FrameHeader::parse(&mut cursor) {
             Ok(Some(frame)) => frame,
-            Ok(None) => return,
+            Ok(None) => return false,
             Err(_) => {
                 // tungstenite fails on the same error, so whatever follows doesn't matter.
                 self.passthrough = u64::MAX;
-                return;
+                return true;
             }
         };
         let header_len = cursor.position() as usize;
 
         if !self.is_compressed(&header, len) {
             self.passthrough = (header_len as u64).saturating_add(len);
-            return;
+            return true;
         }
 
         // The length can't overflow as it is lower than the maximum frame size.
         let len = len as usize;
         if self.input.len() < header_len + len {
-            return;
+            return false;
         }
         self.input.advance(header_len);
         let mut payload = self.input.split_to(len);
@@ -470,6 +470,7 @@ impl<S> InflateStream<S> {
             opcode: header.opcode,
             is_final: header.is_final,
         });
+        true
     }
 
     /// Decompresses a chunk of the current frame and writes it to the output as a plain frame.
@@ -535,42 +536,6 @@ impl<S> InflateStream<S> {
         }
         Ok(())
     }
-
-    /// Reads from what was already received from the inner stream, doing at most one step of
-    /// the rewriting. Returns `false` if there is nothing to read without more data.
-    fn read_buffered(&mut self, buf: &mut ReadBuf<'_>) -> io::Result<bool> {
-        if self.output.is_empty() {
-            if self.frame.is_none() && self.passthrough == 0 {
-                self.next_frame();
-            }
-            if let Some(frame) = self.frame.take() {
-                self.inflate_chunk(frame)?;
-            }
-        }
-
-        if !self.output.is_empty() {
-            let len = self.output.len().min(buf.remaining());
-            buf.put_slice(&self.output[..len]);
-            self.output.advance(len);
-            if self.output.is_empty() && self.frame.is_none() {
-                // Don't hold a whole chunk for an idle connection.
-                self.output = BytesMut::new();
-            }
-            return Ok(true);
-        }
-
-        if self.passthrough > 0 && !self.input.is_empty() {
-            let len = (self.input.len() as u64)
-                .min(buf.remaining() as u64)
-                .min(self.passthrough);
-            buf.put_slice(&self.input[..len as usize]);
-            self.input.advance(len as usize);
-            self.passthrough -= len;
-            return Ok(true);
-        }
-
-        Ok(false)
-    }
 }
 
 impl<S: AsyncRead + Unpin> AsyncRead for InflateStream<S> {
@@ -584,32 +549,51 @@ impl<S: AsyncRead + Unpin> AsyncRead for InflateStream<S> {
             return Poll::Ready(Ok(()));
         }
 
-        if this.read_buffered(buf)? {
-            return Poll::Ready(Ok(()));
-        }
-
-        this.input.reserve(this.read_size);
-        let read = ready!(poll_read_buf(
-            Pin::new(&mut this.inner),
-            cx,
-            &mut this.input
-        ))?;
-        if read == 0 {
-            if this.input.is_empty() {
+        loop {
+            if !this.output.is_empty() {
+                let len = this.output.len().min(buf.remaining());
+                buf.put_slice(&this.output[..len]);
+                this.output.advance(len);
+                if this.output.is_empty() && this.frame.is_none() {
+                    // Don't hold a whole chunk for an idle connection.
+                    this.output = BytesMut::new();
+                }
                 return Poll::Ready(Ok(()));
             }
-            // Let tungstenite handle what remains of the truncated frame before the EOF.
-            this.passthrough = u64::MAX;
-        }
 
-        if this.read_buffered(buf)? {
-            return Poll::Ready(Ok(()));
-        }
+            if let Some(frame) = this.frame.take() {
+                this.inflate_chunk(frame)?;
+                continue;
+            }
 
-        // The frame is still incomplete. Returning without any data would mean EOF, so the task
-        // is woken up to read the rest, which lets the executor run something else in between.
-        cx.waker().wake_by_ref();
-        Poll::Pending
+            if this.passthrough > 0 {
+                if !this.input.is_empty() {
+                    let len = (this.input.len() as u64)
+                        .min(buf.remaining() as u64)
+                        .min(this.passthrough);
+                    buf.put_slice(&this.input[..len as usize]);
+                    this.input.advance(len as usize);
+                    this.passthrough -= len;
+                    return Poll::Ready(Ok(()));
+                }
+            } else if this.next_frame() {
+                continue;
+            }
+
+            this.input.reserve(this.read_size);
+            let read = ready!(poll_read_buf(
+                Pin::new(&mut this.inner),
+                cx,
+                &mut this.input
+            ))?;
+            if read == 0 {
+                if this.input.is_empty() {
+                    return Poll::Ready(Ok(()));
+                }
+                // Let tungstenite handle what remains of the truncated frame before the EOF.
+                this.passthrough = u64::MAX;
+            }
+        }
     }
 }
 
