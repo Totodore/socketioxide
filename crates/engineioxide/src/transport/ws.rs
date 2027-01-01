@@ -4,10 +4,10 @@
 //! Other functions are used internally to handle the websocket connection through tasks and channels
 //! and to handle upgrade from polling to ws
 
-use std::{io, sync::Arc, time::Duration};
+use std::{sync::Arc, time::Duration};
 
 use futures_util::{
-    SinkExt, StreamExt, TryStreamExt,
+    Sink, SinkExt, StreamExt, TryStreamExt,
     stream::{SplitSink, SplitStream},
 };
 use http::{HeaderValue, Request, Response, StatusCode, request::Parts};
@@ -37,19 +37,8 @@ const WS_CLOSE_TIMEOUT: Duration = Duration::from_secs(1);
 #[cfg(feature = "ws-deflate")]
 use super::ws_deflate;
 
-/// Transforms a message right before it is written to the websocket.
-pub(super) trait MessageEncoder: Send + 'static {
-    /// An error means that the encoder is in an invalid state and that the connection must be closed.
-    fn encode(&mut self, msg: Message) -> io::Result<Message>;
-}
-
-/// Messages are sent as they are.
-impl MessageEncoder for () {
-    #[inline(always)]
-    fn encode(&mut self, msg: Message) -> io::Result<Message> {
-        Ok(msg)
-    }
-}
+/// The write half of a websocket connection.
+type WsSink<S> = SplitSink<WebSocketStream<S>, Message>;
 
 /// Create a response for websocket upgrade
 fn ws_response<B>(
@@ -151,7 +140,7 @@ where
     res
 }
 
-/// Selects the message codec negotiated for the connection and runs it.
+/// Sets up the extension negotiated for the connection and runs it.
 async fn serve<H: EngineIoHandler, S>(
     engine: Arc<EngineIo<H>>,
     conn: S,
@@ -166,25 +155,29 @@ where
     if let Some(config) = &engine.config.ws_per_message_deflate
         && let Some(negotiated) = ws_deflate::negotiate(config, &req_data.headers)
     {
-        let encoder = ws_deflate::Deflater::new(config, &negotiated);
+        let deflater = ws_deflate::Deflater::new(config, &negotiated);
         let conn = ws_deflate::InflateStream::new(conn, &engine.config, &negotiated);
-        return serve_ws_conn(engine, conn, protocol, sid, req_data, encoder).await;
+        let deflate = move |tx| ws_deflate::DeflateSink::new(tx, deflater);
+        return serve_ws_conn(engine, conn, protocol, sid, req_data, deflate).await;
     }
 
-    serve_ws_conn(engine, conn, protocol, sid, req_data, ()).await
+    serve_ws_conn(engine, conn, protocol, sid, req_data, |tx| tx).await
 }
 
 /// Run a websocket connection until it is closed.
-async fn serve_ws_conn<H: EngineIoHandler, S, E: MessageEncoder>(
+///
+/// `wrap_tx` is applied to the write half of the websocket once the handshake is done.
+async fn serve_ws_conn<H: EngineIoHandler, S, Tx>(
     engine: Arc<EngineIo<H>>,
     conn: S,
     protocol: ProtocolVersion,
     sid: Option<Sid>,
     req_data: Parts,
-    encoder: E,
+    wrap_tx: impl FnOnce(WsSink<S>) -> Tx + Send,
 ) -> Result<(), Error>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    Tx: Sink<Message, Error = tungstenite::Error> + Unpin + Send + 'static,
 {
     let ws_config = WebSocketConfig::default()
         .read_buffer_size(engine.config.ws_read_buffer_size)
@@ -233,7 +226,7 @@ where
     let (tx, rx) = ws.split();
 
     // Pipe between websocket and internal socket channel.
-    tokio::spawn(forward_to_socket::<H, S, E>(socket.clone(), tx, encoder));
+    tokio::spawn(forward_to_socket::<H, _>(socket.clone(), wrap_tx(tx)));
 
     // pipe between internal socket channel and websocket
     match forward_to_handler(&engine, rx, &socket)
@@ -311,12 +304,9 @@ where
 /// Forwards all packets waiting to be sent to the websocket
 ///
 /// The websocket stream is flushed only when the internal channel is drained
-async fn forward_to_socket<H: EngineIoHandler, S, E: MessageEncoder>(
-    socket: Arc<Socket<H::Data>>,
-    mut tx: SplitSink<WebSocketStream<S>, Message>,
-    mut encoder: E,
-) where
-    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+async fn forward_to_socket<H: EngineIoHandler, Tx>(socket: Arc<Socket<H::Data>>, mut tx: Tx)
+where
+    Tx: Sink<Message, Error = tungstenite::Error> + Unpin,
 {
     // A polling request that was in progress during the upgrade may still hold the lock.
     let lock = socket
@@ -331,7 +321,7 @@ async fn forward_to_socket<H: EngineIoHandler, S, E: MessageEncoder>(
     };
 
     // Forward buffered packets until the channel is closed or the session is cancelled.
-    if run_forward_task::<H, S, E>(&mut internal_rx, &socket, &mut tx, &mut encoder)
+    if run_forward_task::<H, _>(&mut internal_rx, &socket, &mut tx)
         .with_cancellation_token(&socket.cancellation_token)
         .await
         .is_none()
@@ -349,13 +339,12 @@ async fn forward_to_socket<H: EngineIoHandler, S, E: MessageEncoder>(
     tokio::time::timeout(WS_CLOSE_TIMEOUT, close).await.ok();
 }
 
-async fn run_forward_task<H: EngineIoHandler, S, E: MessageEncoder>(
+async fn run_forward_task<H: EngineIoHandler, Tx>(
     internal_rx: &mut InternalRx,
     socket: &Socket<H::Data>,
-    tx: &mut SplitSink<WebSocketStream<S>, Message>,
-    encoder: &mut E,
+    tx: &mut Tx,
 ) where
-    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    Tx: Sink<Message, Error = tungstenite::Error> + Unpin,
 {
     let InternalRx {
         buffered_rx,
@@ -372,7 +361,7 @@ async fn run_forward_task<H: EngineIoHandler, S, E: MessageEncoder>(
                 };
                 let rem = std::iter::from_fn(|| buffered_rx.try_recv().ok()).flatten();
                 for packet in packets.into_iter().chain(rem) {
-                    emit_ws_message::<S, H, E>(tx, packet, socket, encoder).await;
+                    emit_ws_message::<_, H>(tx, packet, socket).await;
                 }
             }
             Ok(()) = volatile_rx.changed() => {
@@ -380,7 +369,7 @@ async fn run_forward_task<H: EngineIoHandler, S, E: MessageEncoder>(
                 if let Some(packets) = val {
                     tracing::debug!(sid = %socket.id, packets = packets.len(), "ws volatile flush");
                     for item in packets {
-                        emit_ws_message::<S, H, E>(tx, item, socket, encoder).await;
+                        emit_ws_message::<_, H>(tx, item, socket).await;
                     }
                 }
             },
@@ -391,15 +380,14 @@ async fn run_forward_task<H: EngineIoHandler, S, E: MessageEncoder>(
     }
 }
 
-async fn emit_ws_message<S, H: EngineIoHandler, E: MessageEncoder>(
-    tx: &mut SplitSink<WebSocketStream<S>, Message>,
+async fn emit_ws_message<Tx, H: EngineIoHandler>(
+    tx: &mut Tx,
     item: Packet,
     socket: &Socket<H::Data>,
-    encoder: &mut E,
 ) where
-    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    Tx: Sink<Message, Error = tungstenite::Error> + Unpin,
 {
-    let msg = match item {
+    let res = match item {
         Packet::Binary(bin) | Packet::BinaryV3(bin) => {
             if socket.protocol == ProtocolVersion::V3 {
                 // v3 protocol requires packet type as the first byte.
@@ -407,31 +395,22 @@ async fn emit_ws_message<S, H: EngineIoHandler, E: MessageEncoder>(
                 let mut buff = Vec::with_capacity(bin.len() + 1);
                 buff.push(0x04);
                 buff.extend(bin);
-                Message::Binary(buff.into())
+                tx.feed(Message::Binary(buff.into())).await
             } else {
-                Message::Binary(bin)
+                tx.feed(Message::Binary(bin)).await
             }
         }
         // A Noop Packet maybe sent by the server to upgrade from a polling connection
         // In the case that the packet was not poll in time it will remain in the buffer and therefore
         // it should be discarded here
-        Packet::Noop => return,
+        Packet::Noop => Ok(()),
         _ => {
             let packet: String = item.into();
-            Message::Text(packet.into())
+            tx.feed(Message::Text(packet.into())).await
         }
     };
 
-    let msg = match encoder.encode(msg) {
-        Ok(msg) => msg,
-        Err(e) => {
-            tracing::debug!(sid = %socket.id, %e, "error encoding packet");
-            socket.close(DisconnectReason::TransportError);
-            return;
-        }
-    };
-
-    if let Err(e) = tx.feed(msg).await {
+    if let Err(e) = res {
         tracing::debug!(sid = %socket.id, %e, "error sending packet");
     }
 }
@@ -609,11 +588,7 @@ mod tests {
         let (tx, _rx) = server.split();
 
         let polling = socket.internal_rx.lock().await;
-        let writer = tokio::spawn(forward_to_socket::<StubHandler, _, ()>(
-            socket.clone(),
-            tx,
-            (),
-        ));
+        let writer = tokio::spawn(forward_to_socket::<StubHandler, _>(socket.clone(), tx));
         tokio::time::sleep(Duration::from_millis(20)).await;
         assert!(!writer.is_finished(), "the writer should wait for the lock");
 
@@ -634,11 +609,7 @@ mod tests {
         let (tx, _rx) = server.split();
 
         let _polling = socket.internal_rx.lock().await;
-        let writer = tokio::spawn(forward_to_socket::<StubHandler, _, ()>(
-            socket.clone(),
-            tx,
-            (),
-        ));
+        let writer = tokio::spawn(forward_to_socket::<StubHandler, _>(socket.clone(), tx));
         tokio::time::sleep(Duration::from_millis(20)).await;
 
         socket.cancellation_token.cancel();

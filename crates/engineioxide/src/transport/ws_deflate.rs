@@ -3,7 +3,8 @@
 //! `tungstenite` doesn't support websocket extensions: it can send a frame with the RSV1 bit set
 //! through [`Message::Frame`], but it fails the connection as soon as it receives one. So each
 //! direction is handled on its own:
-//! - [`Deflater`] compresses the outgoing messages and sends them as raw frames.
+//! - [`DeflateSink`] sits above `tungstenite` and compresses the outgoing messages with a
+//!   [`Deflater`], to send them as raw frames.
 //! - [`InflateStream`] sits below `tungstenite` and rewrites the incoming compressed frames as
 //!   plain ones. Every other frame goes through untouched, so all the validation, size limits and
 //!   protocol errors remain the job of `tungstenite`.
@@ -22,6 +23,7 @@ use std::{
 
 use bytes::{Buf, BufMut, BytesMut};
 use flate2::{Compress, Compression, Decompress, FlushCompress, FlushDecompress, Status};
+use futures_util::Sink;
 use http::{HeaderMap, HeaderValue, header::SEC_WEBSOCKET_EXTENSIONS};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio_tungstenite::tungstenite::{
@@ -34,8 +36,6 @@ use tokio_tungstenite::tungstenite::{
 use tokio_util::io::poll_read_buf;
 
 use crate::config::{EngineIoConfig, PerMessageDeflateConfig};
-
-use super::ws::MessageEncoder;
 
 /// The name of the extension in the `Sec-WebSocket-Extensions` header.
 const EXTENSION_NAME: &str = "permessage-deflate";
@@ -258,23 +258,75 @@ impl Deflater {
         frame.header_mut().rsv1 = true;
         Ok(Message::Frame(frame))
     }
-}
 
-impl MessageEncoder for Deflater {
+    /// Forgets everything about the previous messages.
+    ///
+    /// This is always safe: the next message is then compressed without any reference to the
+    /// previous ones, which a client can read whether it kept its own context or not.
+    fn reset(&mut self) {
+        self.compress = None;
+    }
+
+    /// Compresses a message if it is worth it.
+    ///
     /// A message under the threshold is sent as is, which doesn't alter the compression context.
     ///
     /// A message that didn't shrink can't be sent as is once it is compressed:
     /// it is already part of the context, which would then differ from the one of the client.
-    fn encode(&mut self, msg: Message) -> io::Result<Message> {
-        match &msg {
+    ///
+    /// A message that fails to be compressed is sent as is with a new context,
+    /// so that the failure never reaches the connection.
+    pub fn encode(&mut self, msg: Message) -> Message {
+        let compressed = match &msg {
             Message::Text(data) if data.len() >= self.threshold && !data.is_empty() => {
                 self.compressed_frame(data.as_bytes(), OpData::Text)
             }
             Message::Binary(data) if data.len() >= self.threshold && !data.is_empty() => {
                 self.compressed_frame(data, OpData::Binary)
             }
-            _ => Ok(msg),
-        }
+            _ => return msg,
+        };
+
+        compressed.unwrap_or_else(|e| {
+            tracing::warn!(%e, "error compressing ws message, sending it uncompressed");
+            self.reset();
+            msg
+        })
+    }
+}
+
+/// A sink that compresses the outgoing messages of a connection before they reach `tungstenite`.
+///
+/// Everything else is left to the inner sink.
+pub(super) struct DeflateSink<Si> {
+    inner: Si,
+    deflater: Deflater,
+}
+
+impl<Si> DeflateSink<Si> {
+    pub fn new(inner: Si, deflater: Deflater) -> Self {
+        Self { inner, deflater }
+    }
+}
+
+impl<Si: Sink<Message> + Unpin> Sink<Message> for DeflateSink<Si> {
+    type Error = Si::Error;
+
+    fn poll_ready(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        Pin::new(&mut self.get_mut().inner).poll_ready(cx)
+    }
+
+    fn start_send(self: Pin<&mut Self>, msg: Message) -> Result<(), Self::Error> {
+        let this = self.get_mut();
+        Pin::new(&mut this.inner).start_send(this.deflater.encode(msg))
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        Pin::new(&mut self.get_mut().inner).poll_flush(cx)
+    }
+
+    fn poll_close(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        Pin::new(&mut self.get_mut().inner).poll_close(cx)
     }
 }
 
@@ -817,9 +869,9 @@ mod tests {
     fn encode_leaves_small_messages_as_is() {
         let mut deflater = deflater(10, false);
         let text = Message::Text("too small".into());
-        assert_eq!(deflater.encode(text.clone()).unwrap(), text);
+        assert_eq!(deflater.encode(text.clone()), text);
         let binary = Message::Binary(vec![0; 9].into());
-        assert_eq!(deflater.encode(binary.clone()).unwrap(), binary);
+        assert_eq!(deflater.encode(binary.clone()), binary);
         assert!(
             deflater.compress.is_none(),
             "context should be lazily created"
@@ -835,7 +887,7 @@ mod tests {
             Message::Ping(vec![0; 10].into()),
             Message::Close(None),
         ] {
-            assert_eq!(deflater.encode(msg.clone()).unwrap(), msg);
+            assert_eq!(deflater.encode(msg.clone()), msg);
         }
     }
 
@@ -844,14 +896,14 @@ mod tests {
         let mut deflater = deflater(0, false);
         let data = "a".repeat(1024);
 
-        let frame = unwrap_frame(deflater.encode(Message::Text(data.clone().into())).unwrap());
+        let frame = unwrap_frame(deflater.encode(Message::Text(data.clone().into())));
         let header = frame.header();
         assert!(header.rsv1 && header.is_final && !header.rsv2 && !header.rsv3);
         assert_eq!(header.opcode, OpCode::Data(OpData::Text));
         assert!(frame.payload().len() < data.len());
         assert!(!frame.payload().ends_with(&SYNC_FLUSH_TAIL));
 
-        let frame = unwrap_frame(deflater.encode(Message::Binary(data.into())).unwrap());
+        let frame = unwrap_frame(deflater.encode(Message::Binary(data.into())));
         assert_eq!(frame.header().opcode, OpCode::Data(OpData::Binary));
     }
 
@@ -862,8 +914,8 @@ mod tests {
         let data = "hello world, this is a test ".repeat(10);
 
         let msg = || Message::Text(data.clone().into());
-        let first = unwrap_frame(deflater.encode(msg()).unwrap());
-        let second = unwrap_frame(deflater.encode(msg()).unwrap());
+        let first = unwrap_frame(deflater.encode(msg()));
+        let second = unwrap_frame(deflater.encode(msg()));
         assert!(second.len() < first.len(), "the context should be reused");
 
         assert_eq!(inflate(&mut client, first.payload()), data.as_bytes());
@@ -878,12 +930,29 @@ mod tests {
 
         for _ in 0..2 {
             let msg = Message::Text(data.clone().into());
-            let frame = unwrap_frame(deflater.encode(msg).unwrap());
+            let frame = unwrap_frame(deflater.encode(msg));
             // Each message must be readable on its own
             let mut client = Decompress::new(false);
             assert_eq!(inflate(&mut client, frame.payload()), data.as_bytes());
             assert!(deflater.compress.is_none(), "context should be released");
         }
+    }
+
+    #[test]
+    fn encode_after_reset_is_readable_with_the_previous_context() {
+        let mut deflater = deflater(0, false);
+        // The client is not aware of the reset and keeps its context.
+        let mut client = Decompress::new(false);
+        let data = "hello world, this is a test ".repeat(10);
+
+        let msg = || Message::Text(data.clone().into());
+        let first = unwrap_frame(deflater.encode(msg()));
+        deflater.reset();
+        let second = unwrap_frame(deflater.encode(msg()));
+        assert_eq!(second.len(), first.len(), "the context should be new");
+
+        assert_eq!(inflate(&mut client, first.payload()), data.as_bytes());
+        assert_eq!(inflate(&mut client, second.payload()), data.as_bytes());
     }
 
     /// A pseudo random and not compressible payload.
@@ -904,11 +973,8 @@ mod tests {
         // A message that doesn't compress exceeds the first output buffer.
         for len in [1, 2, 63, 64, 1024, 4096, 1 << 20] {
             let data = noise(len);
-            let frame = unwrap_frame(
-                deflater(0, false)
-                    .encode(Message::Binary(data.clone().into()))
-                    .unwrap(),
-            );
+            let frame =
+                unwrap_frame(deflater(0, false).encode(Message::Binary(data.clone().into())));
             let mut client = Decompress::new(false);
             assert_eq!(inflate(&mut client, frame.payload()), data, "len {len}");
         }
@@ -1323,7 +1389,7 @@ mod tests {
                 let mut client = Decompress::new_with_window_bits(false, window_bits);
                 for _ in 0..2 {
                     let msg = Message::Text(data.clone().into());
-                    let frame = unwrap_frame(deflater.encode(msg).unwrap());
+                    let frame = unwrap_frame(deflater.encode(msg));
                     assert_eq!(inflate(&mut client, frame.payload()), data.as_bytes());
                 }
             }
@@ -1517,7 +1583,7 @@ mod tests {
     async fn writes_are_forwarded() {
         let (mut ws, mut client) = server(&server_config(), false).await;
         let mut deflater = deflater(0, false);
-        let msg = deflater.encode(Message::Text("hello".into())).unwrap();
+        let msg = deflater.encode(Message::Text("hello".into()));
         futures_util::SinkExt::send(&mut ws, msg).await.unwrap();
 
         let mut buf = [0; 2];
@@ -1526,5 +1592,35 @@ mod tests {
             .unwrap();
         // FIN + RSV1 + text opcode
         assert_eq!(buf[0], 0xC1);
+    }
+
+    #[tokio::test]
+    async fn sink_compresses_messages() {
+        use futures_util::SinkExt;
+        use tokio::io::AsyncReadExt;
+
+        let (ws, mut client) = server(&server_config(), false).await;
+        let mut tx = DeflateSink::new(ws, deflater(8, false));
+        let data = "hello world, this is a test ".repeat(10);
+
+        tx.send(Message::Text(data.clone().into())).await.unwrap();
+        tx.send(Message::Text("small".into())).await.unwrap();
+
+        // FIN + RSV1 + text opcode, then the length of an unmasked payload.
+        let mut header = [0; 2];
+        client.read_exact(&mut header).await.unwrap();
+        assert_eq!(header[0], 0xC1);
+        assert!(header[1] < 126, "the message should be compressed");
+        let mut payload = vec![0; header[1] as usize];
+        client.read_exact(&mut payload).await.unwrap();
+        assert_eq!(
+            inflate(&mut Decompress::new(false), &payload),
+            data.as_bytes()
+        );
+
+        // The second message is under the threshold: FIN + text opcode.
+        let mut frame = [0; 7];
+        client.read_exact(&mut frame).await.unwrap();
+        assert_eq!(frame, *b"\x81\x05small");
     }
 }
