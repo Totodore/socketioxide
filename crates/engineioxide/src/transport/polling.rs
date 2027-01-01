@@ -92,14 +92,13 @@ where
         return Err(Error::TransportMismatch);
     }
 
-    #[cfg(test)]
-    test_hook::before_lock().await;
-
-    // Try the lock before reading the upgrade flag. `upgrade_handshake` sets the flag and then
-    // takes the lock, so a request that finds the lock held by an upgrade always sees the flag.
-    // If the upgrade is already over (`!is_http`), the websocket writer holds the lock.
+    // An upgrade sets the flag, then takes the lock. Therefore the flag is read on both sides of `try_lock`:
+    // * after, to see an upgrade that started and took the lock since the first read.
+    // * before, to see an upgrade that was aborted (flag cleared) since `try_lock` failed.
+    // If the upgrade completed in the meantime, the transport is not http anymore.
+    let was_upgrading = socket.is_upgrading();
     let rx = socket.internal_rx.try_lock();
-    if socket.is_upgrading() || (rx.is_err() && !socket.is_http()) {
+    if was_upgrading || socket.is_upgrading() || !socket.is_http() {
         tracing::debug!(%sid, "socket is upgrading, sending noop packet");
 
         let data = payload::packet_encoder(Packet::Noop, socket.protocol, socket.supports_binary);
@@ -224,32 +223,6 @@ where
         }?;
     }
     Ok(http_response(StatusCode::OK, "ok", false))
-}
-
-/// Lets a test run code inside a polling request, between its first checks and its attempt to
-/// take the lock, to reproduce a websocket upgrade that starts in between.
-#[cfg(test)]
-pub(crate) mod test_hook {
-    use std::{cell::RefCell, future::Future, pin::Pin};
-
-    type Hook = Pin<Box<dyn Future<Output = ()> + Send>>;
-
-    thread_local! {
-        static BEFORE_LOCK: RefCell<Option<Hook>> = const { RefCell::new(None) };
-    }
-
-    /// Runs `hook` in the next polling request polled on this thread,
-    /// just before it tries to take the lock of the socket.
-    pub(crate) fn set_before_lock(hook: impl Future<Output = ()> + Send + 'static) {
-        BEFORE_LOCK.with(|h| *h.borrow_mut() = Some(Box::pin(hook)));
-    }
-
-    pub(super) async fn before_lock() {
-        let hook = BEFORE_LOCK.with(|h| h.borrow_mut().take());
-        if let Some(hook) = hook {
-            hook.await;
-        }
-    }
 }
 
 mod rx_stream {
