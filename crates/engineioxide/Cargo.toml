@@ -42,6 +42,7 @@ hyper-util = { workspace = true, features = ["tokio"] }
 tracing.workspace = true
 
 [dev-dependencies]
+futures-util = { workspace = true, features = ["async-await-macro"] }
 tokio = { workspace = true, features = ["macros", "parking_lot"] }
 tracing-subscriber.workspace = true
 criterion.workspace = true

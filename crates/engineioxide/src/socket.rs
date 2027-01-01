@@ -298,15 +298,15 @@ where
         Ok(())
     }
     pub(crate) fn is_upgrading(&self) -> bool {
-        self.upgrading.load(Ordering::Relaxed)
+        self.upgrading.load(Ordering::SeqCst)
     }
     /// Mark the socket as upgrading. Returns `false` if an upgrade is already in progress.
     pub(crate) fn start_upgrade(&self) -> bool {
-        !self.upgrading.swap(true, Ordering::Relaxed)
+        !self.upgrading.swap(true, Ordering::SeqCst)
     }
     /// Go back to the current transport after a failed upgrade.
     pub(crate) fn abort_upgrade(&self) {
-        self.upgrading.store(false, Ordering::Relaxed);
+        self.upgrading.store(false, Ordering::SeqCst);
     }
 
     /// Spawn the heartbeat job
@@ -423,10 +423,14 @@ where
 
     /// Sets the [`TransportType`] to WebSocket
     /// Used when the client upgrade the connection from HTTP to WebSocket
-    pub(crate) fn upgrade_to_websocket(&self) {
-        self.upgrading.store(false, Ordering::Relaxed);
+    pub(crate) async fn upgrade_to_websocket(&self) {
+        // Set the transport before clearing the flag: a polling request
+        // that sees the flag cleared must also see the new transport.
         self.transport
             .store(TransportType::Websocket as u8, Ordering::Relaxed);
+        #[cfg(test)]
+        tokio::task::yield_now().await; // lets a test run a polling request here
+        self.upgrading.store(false, Ordering::SeqCst);
     }
 
     /// Returns the current [`TransportType`] of the [`Socket`]

@@ -92,7 +92,18 @@ where
         return Err(Error::TransportMismatch);
     }
 
-    if socket.is_upgrading() {
+    // An upgrade sets the flag, then takes the lock. The flag is read on both sides of `try_lock`:
+    // * after, to see an upgrade that started since the first read.
+    // * before, to see an upgrade that was aborted since `try_lock` failed.
+    // A completed upgrade is seen through the transport.
+    // Not covered: an upgrade that starts after the first read and aborts before the second one.
+    let was_upgrading = socket.is_upgrading();
+    #[cfg(test)]
+    tokio::task::yield_now().await; // lets a test run an upgrade here
+    let rx = socket.internal_rx.try_lock();
+    #[cfg(test)]
+    tokio::task::yield_now().await; // lets a test abort an upgrade here
+    if was_upgrading || socket.is_upgrading() || !socket.is_http() {
         tracing::debug!(%sid, "socket is upgrading, sending noop packet");
 
         let data = payload::packet_encoder(Packet::Noop, socket.protocol, socket.supports_binary);
@@ -103,7 +114,7 @@ where
 
     // If the socket is already locked, it means that the socket is being used by another request
     // In case of multiple http polling, session should be closed
-    let mut rx = match socket.internal_rx.try_lock() {
+    let mut rx = match rx {
         Ok(s) => s,
         Err(_) => {
             socket.close(DisconnectReason::MultipleHttpPollingError);

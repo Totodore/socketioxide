@@ -482,7 +482,7 @@ where
         p => Err(Error::BadPacket(p))?,
     };
 
-    socket.upgrade_to_websocket();
+    socket.upgrade_to_websocket().await;
     Ok(())
 }
 
@@ -493,14 +493,16 @@ fn ws_bytes_to_str(bytes: tungstenite::Utf8Bytes) -> Str {
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
+    use std::{pin::pin, task::Poll, time::Duration};
 
     use bytes::Bytes;
-    use futures_util::StreamExt;
+    use futures_util::{StreamExt, poll};
     use http::Request;
+    use http_body_util::{BodyExt, Empty};
     use tokio::io::DuplexStream;
 
     use super::*;
+    use crate::transport::polling::polling_req;
 
     const TIMEOUT: Duration = Duration::from_secs(1);
 
@@ -553,6 +555,109 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(msg, Message::text("4hello"));
+    }
+
+    fn polling_session() -> (Arc<EngineIo<StubHandler>>, Arc<Socket<()>>) {
+        let engine = Arc::new(EngineIo::new(
+            Arc::new(StubHandler),
+            EngineIoConfig::default(),
+        ));
+        let socket = engine.create_session(
+            ProtocolVersion::V4,
+            TransportType::Polling,
+            Request::<()>::default().into_parts().0,
+            false,
+        );
+        (engine, socket)
+    }
+
+    /// The polling request is answered with a noop packet and the session is still opened.
+    async fn assert_noop(
+        res: Poll<Result<Response<ResponseBody<Empty<Bytes>>>, Error>>,
+        engine: &EngineIo<StubHandler>,
+        sid: Sid,
+    ) {
+        let Poll::Ready(res) = res else {
+            panic!("the polling request should be answered immediately");
+        };
+        let res = res.expect("the polling request should not fail");
+        let body = res.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(body, "6");
+        assert!(engine.get_socket(sid).is_some());
+    }
+
+    // In the following tests, futures are polled by hand with `poll!` to interleave an upgrade
+    // with the `yield_now` points around the `try_lock` of `polling_req`.
+
+    #[tokio::test]
+    async fn polling_request_racing_an_upgrade_start() {
+        let (engine, socket) = polling_session();
+        let (mut server, _client) = ws_pair().await;
+        let mut polling = pin!(polling_req(engine.clone(), ProtocolVersion::V4, socket.id));
+        let mut upgrade = pin!(upgrade_handshake::<StubHandler, _>(&socket, &mut server));
+
+        assert!(poll!(polling.as_mut()).is_pending()); // not upgrading yet
+        assert!(poll!(upgrade.as_mut()).is_pending()); // holds the lock, waiting for the probe
+        assert!(socket.is_upgrading() && socket.internal_rx.try_lock().is_err());
+        assert!(poll!(polling.as_mut()).is_pending()); // fails to lock
+
+        assert_noop(poll!(polling), &engine, socket.id).await;
+    }
+
+    #[tokio::test]
+    async fn polling_request_racing_an_upgrade_abort() {
+        let (engine, socket) = polling_session();
+        let (mut server, client) = ws_pair().await;
+        let mut polling = pin!(polling_req(engine.clone(), ProtocolVersion::V4, socket.id));
+        let mut upgrade = pin!(upgrade_handshake::<StubHandler, _>(&socket, &mut server));
+
+        assert!(poll!(upgrade.as_mut()).is_pending()); // holds the lock, waiting for the probe
+        assert!(poll!(polling.as_mut()).is_pending());
+        assert!(poll!(polling.as_mut()).is_pending()); // fails to lock
+        drop(client);
+        assert!(matches!(poll!(upgrade.as_mut()), Poll::Ready(Err(_))));
+        assert!(!socket.is_upgrading() && socket.is_http());
+
+        assert_noop(poll!(polling), &engine, socket.id).await;
+    }
+
+    #[tokio::test]
+    async fn polling_request_racing_an_upgrade_end() {
+        let (engine, socket) = polling_session();
+        let (mut server, mut client) = ws_pair().await;
+        let mut polling = pin!(polling_req(engine.clone(), ProtocolVersion::V4, socket.id));
+        let mut upgrade = pin!(upgrade_handshake::<StubHandler, _>(&socket, &mut server));
+
+        assert!(poll!(polling.as_mut()).is_pending()); // not upgrading yet
+        client.send(Message::text("2probe")).await.unwrap();
+        client.send(Message::text("5")).await.unwrap();
+        assert!(poll!(upgrade.as_mut()).is_pending()); // stops in `upgrade_to_websocket`
+        // Only one of the transport and the flag is updated, whatever the order.
+        assert_eq!(socket.is_ws(), socket.is_upgrading());
+        assert!(poll!(polling.as_mut()).is_pending()); // fails to lock
+
+        assert_noop(poll!(polling), &engine, socket.id).await;
+        upgrade.await.unwrap();
+        assert!(socket.is_ws() && !socket.is_upgrading());
+    }
+
+    #[tokio::test]
+    async fn polling_request_racing_a_whole_upgrade() {
+        let (engine, socket) = polling_session();
+        let (mut server, mut client) = ws_pair().await;
+        let mut polling = pin!(polling_req(engine.clone(), ProtocolVersion::V4, socket.id));
+
+        assert!(poll!(polling.as_mut()).is_pending()); // not upgrading yet
+        client.send(Message::text("2probe")).await.unwrap();
+        client.send(Message::text("5")).await.unwrap();
+        upgrade_handshake::<StubHandler, _>(&socket, &mut server)
+            .await
+            .unwrap();
+        assert!(socket.is_ws());
+        socket.emit(Str::from("hello")).unwrap(); // must be left to the ws writer
+        assert!(poll!(polling.as_mut()).is_pending()); // takes the lock before the ws writer
+
+        assert_noop(poll!(polling), &engine, socket.id).await;
     }
 
     #[tokio::test]
