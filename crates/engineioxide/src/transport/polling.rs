@@ -97,7 +97,11 @@ where
     // * before, to see an upgrade that was aborted (flag cleared) since `try_lock` failed.
     // If the upgrade completed in the meantime, the transport is not http anymore.
     let was_upgrading = socket.is_upgrading();
+    #[cfg(test)]
+    tokio::task::yield_now().await; // lets a test run an upgrade here
     let rx = socket.internal_rx.try_lock();
+    #[cfg(test)]
+    tokio::task::yield_now().await; // lets a test abort an upgrade here
     if was_upgrading || socket.is_upgrading() || !socket.is_http() {
         tracing::debug!(%sid, "socket is upgrading, sending noop packet");
 

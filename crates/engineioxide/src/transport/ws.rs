@@ -493,14 +493,16 @@ fn ws_bytes_to_str(bytes: tungstenite::Utf8Bytes) -> Str {
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
+    use std::{pin::pin, time::Duration};
 
     use bytes::Bytes;
-    use futures_util::StreamExt;
+    use futures_util::{FutureExt, StreamExt};
     use http::Request;
+    use http_body_util::{BodyExt, Empty};
     use tokio::io::DuplexStream;
 
     use super::*;
+    use crate::transport::polling::polling_req;
 
     const TIMEOUT: Duration = Duration::from_secs(1);
 
@@ -553,6 +555,88 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(msg, Message::text("4hello"));
+    }
+
+    fn polling_session() -> (Arc<EngineIo<StubHandler>>, Arc<Socket<()>>) {
+        let engine = Arc::new(EngineIo::new(
+            Arc::new(StubHandler),
+            EngineIoConfig::default(),
+        ));
+        let socket = engine.create_session(
+            ProtocolVersion::V4,
+            TransportType::Polling,
+            Request::<()>::default().into_parts().0,
+            false,
+        );
+        (engine, socket)
+    }
+
+    /// The polling request is answered with a noop packet and the session is still opened.
+    async fn assert_noop(
+        res: Option<Result<Response<ResponseBody<Empty<Bytes>>>, Error>>,
+        engine: &EngineIo<StubHandler>,
+        sid: Sid,
+    ) {
+        let res = res
+            .expect("the polling request should be answered immediately")
+            .expect("the polling request should not fail");
+        let body = res.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(body, "6");
+        assert!(engine.get_socket(sid).is_some());
+    }
+
+    // In the following tests, futures are polled by hand with `now_or_never` to interleave an upgrade
+    // with the `yield_now` points around the `try_lock` of `polling_req`.
+
+    #[tokio::test]
+    async fn polling_request_racing_an_upgrade_start() {
+        let (engine, socket) = polling_session();
+        let (mut server, _client) = ws_pair().await;
+        let mut polling = pin!(polling_req(engine.clone(), ProtocolVersion::V4, socket.id));
+        let mut upgrade = pin!(upgrade_handshake::<StubHandler, _>(&socket, &mut server));
+
+        assert!(polling.as_mut().now_or_never().is_none()); // not upgrading yet
+        assert!(upgrade.as_mut().now_or_never().is_none()); // holds the lock, waiting for the probe
+        assert!(socket.is_upgrading() && socket.internal_rx.try_lock().is_err());
+        assert!(polling.as_mut().now_or_never().is_none()); // fails to lock
+
+        assert_noop(polling.now_or_never(), &engine, socket.id).await;
+    }
+
+    #[tokio::test]
+    async fn polling_request_racing_an_upgrade_abort() {
+        let (engine, socket) = polling_session();
+        let (mut server, client) = ws_pair().await;
+        let mut polling = pin!(polling_req(engine.clone(), ProtocolVersion::V4, socket.id));
+        let mut upgrade = pin!(upgrade_handshake::<StubHandler, _>(&socket, &mut server));
+
+        assert!(upgrade.as_mut().now_or_never().is_none()); // holds the lock, waiting for the probe
+        assert!(polling.as_mut().now_or_never().is_none());
+        assert!(polling.as_mut().now_or_never().is_none()); // fails to lock
+        drop(client);
+        assert!(matches!(upgrade.as_mut().now_or_never(), Some(Err(_))));
+        assert!(!socket.is_upgrading() && socket.is_http());
+
+        assert_noop(polling.now_or_never(), &engine, socket.id).await;
+    }
+
+    #[tokio::test]
+    async fn polling_request_racing_a_whole_upgrade() {
+        let (engine, socket) = polling_session();
+        let (mut server, mut client) = ws_pair().await;
+        let mut polling = pin!(polling_req(engine.clone(), ProtocolVersion::V4, socket.id));
+
+        assert!(polling.as_mut().now_or_never().is_none()); // not upgrading yet
+        client.send(Message::text("2probe")).await.unwrap();
+        client.send(Message::text("5")).await.unwrap();
+        upgrade_handshake::<StubHandler, _>(&socket, &mut server)
+            .await
+            .unwrap();
+        assert!(socket.is_ws());
+        socket.emit(Str::from("hello")).unwrap(); // must be left to the ws writer
+        assert!(polling.as_mut().now_or_never().is_none()); // takes the lock before the ws writer
+
+        assert_noop(polling.now_or_never(), &engine, socket.id).await;
     }
 
     #[tokio::test]
