@@ -482,7 +482,7 @@ where
         p => Err(Error::BadPacket(p))?,
     };
 
-    socket.upgrade_to_websocket();
+    socket.upgrade_to_websocket().await;
     Ok(())
 }
 
@@ -618,6 +618,26 @@ mod tests {
         assert!(!socket.is_upgrading() && socket.is_http());
 
         assert_noop(polling.now_or_never(), &engine, socket.id).await;
+    }
+
+    #[tokio::test]
+    async fn polling_request_racing_an_upgrade_end() {
+        let (engine, socket) = polling_session();
+        let (mut server, mut client) = ws_pair().await;
+        let mut polling = pin!(polling_req(engine.clone(), ProtocolVersion::V4, socket.id));
+        let mut upgrade = pin!(upgrade_handshake::<StubHandler, _>(&socket, &mut server));
+
+        assert!(polling.as_mut().now_or_never().is_none()); // not upgrading yet
+        client.send(Message::text("2probe")).await.unwrap();
+        client.send(Message::text("5")).await.unwrap();
+        assert!(upgrade.as_mut().now_or_never().is_none()); // stops in `upgrade_to_websocket`
+        // Only one of the transport and the flag is updated, whatever the order.
+        assert_eq!(socket.is_ws(), socket.is_upgrading());
+        assert!(polling.as_mut().now_or_never().is_none()); // fails to lock
+
+        assert_noop(polling.now_or_never(), &engine, socket.id).await;
+        upgrade.await.unwrap();
+        assert!(socket.is_ws() && !socket.is_upgrading());
     }
 
     #[tokio::test]

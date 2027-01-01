@@ -423,11 +423,13 @@ where
 
     /// Sets the [`TransportType`] to WebSocket
     /// Used when the client upgrade the connection from HTTP to WebSocket
-    pub(crate) fn upgrade_to_websocket(&self) {
+    pub(crate) async fn upgrade_to_websocket(&self) {
         // The transport is set before clearing the flag (`Release`), so that a polling request
         // that sees the flag cleared (`Acquire`) also sees the new transport.
         self.transport
             .store(TransportType::Websocket as u8, Ordering::Relaxed);
+        #[cfg(test)]
+        tokio::task::yield_now().await; // lets a test run a polling request here
         self.upgrading.store(false, Ordering::Release);
     }
 
