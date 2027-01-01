@@ -56,7 +56,7 @@ const MAX_INFLATED_CHUNK_SIZE: usize = 64 * 1024;
 
 /// The result of a successful negotiation of the extension.
 #[derive(Debug, PartialEq)]
-pub(super) struct Negotiated {
+pub struct Negotiated {
     /// The value of the `Sec-WebSocket-Extensions` response header.
     pub response: HeaderValue,
     /// The compression context must not be kept between two outgoing messages.
@@ -73,10 +73,7 @@ pub(super) struct Negotiated {
 ///
 /// This fn only depends on its arguments, so calling it when building the response and when
 /// setting up the connection gives the same result.
-pub(super) fn negotiate(
-    config: &PerMessageDeflateConfig,
-    headers: &HeaderMap,
-) -> Option<Negotiated> {
+pub fn negotiate(config: &PerMessageDeflateConfig, headers: &HeaderMap) -> Option<Negotiated> {
     let offer = headers
         .get_all(SEC_WEBSOCKET_EXTENSIONS)
         .iter()
@@ -201,7 +198,7 @@ fn parse_window_bits(value: &str) -> Option<u8> {
 ///
 /// The compression context is allocated when compressing the first message
 /// and it is only kept if the context takeover is enabled.
-pub(super) struct Deflater {
+pub struct Deflater {
     compress: Option<Compress>,
     level: Compression,
     threshold: usize,
@@ -210,6 +207,7 @@ pub(super) struct Deflater {
 }
 
 impl Deflater {
+    /// Creates the compressor of a connection from the result of the negotiation.
     pub fn new(config: &PerMessageDeflateConfig, negotiated: &Negotiated) -> Self {
         Self {
             compress: None,
@@ -298,12 +296,13 @@ impl Deflater {
 /// A sink that compresses the outgoing messages of a connection before they reach `tungstenite`.
 ///
 /// Everything else is left to the inner sink.
-pub(super) struct DeflateSink<Si> {
+pub struct DeflateSink<Si> {
     inner: Si,
     deflater: Deflater,
 }
 
 impl<Si> DeflateSink<Si> {
+    /// Wraps a sink of websocket messages to compress them with the given compressor.
     pub fn new(inner: Si, deflater: Deflater) -> Self {
         Self { inner, deflater }
     }
@@ -374,7 +373,7 @@ impl InflatingFrame {
 /// unmasked frames sent by the client while leaving the payload as is.
 ///
 /// Writes go directly to the inner stream.
-pub(super) struct InflateStream<S> {
+pub struct InflateStream<S> {
     inner: S,
     /// The bytes read from the inner stream and not consumed yet.
     input: BytesMut,
@@ -395,6 +394,7 @@ pub(super) struct InflateStream<S> {
 }
 
 impl<S> InflateStream<S> {
+    /// Wraps the raw stream of a connection from the result of the negotiation.
     pub fn new(inner: S, config: &EngineIoConfig, negotiated: &Negotiated) -> Self {
         Self {
             inner,

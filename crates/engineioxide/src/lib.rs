@@ -8,9 +8,15 @@ pub use socket::{DisconnectReason, Socket};
 #[doc(hidden)]
 #[cfg(feature = "__test_harness")]
 pub use engineioxide_core::{OpenPacket, Packet, PacketParseError};
+
+/// The websocket layer of the ws transport, to test it without the engine.io protocol on top.
 #[doc(hidden)]
-#[cfg(all(feature = "ws-deflate", feature = "__test_harness"))]
-pub use transport::ws_echo::echo_req as ws_echo_req;
+#[cfg(feature = "__test_harness")]
+pub mod ws {
+    pub use crate::transport::ws::{ws_config, ws_response};
+    #[cfg(feature = "ws-deflate")]
+    pub use crate::transport::ws_deflate as deflate;
+}
 
 pub mod config;
 pub mod handler;

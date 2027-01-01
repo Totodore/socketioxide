@@ -7,9 +7,7 @@ use crate::config::EngineIoConfig;
 pub mod polling;
 pub mod ws;
 #[cfg(feature = "ws-deflate")]
-mod ws_deflate;
-#[cfg(all(feature = "ws-deflate", feature = "__test_harness"))]
-pub mod ws_echo;
+pub mod ws_deflate;
 
 fn make_open_packet(transport: TransportType, id: Sid, config: &EngineIoConfig) -> OpenPacket {
     let upgrades = if transport == TransportType::Polling {

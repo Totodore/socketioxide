@@ -19,6 +19,9 @@ tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
 tracing-subscriber.workspace = true
 tracing.workspace = true
 serde_json.workspace = true
+futures-util = { workspace = true, features = ["sink"], optional = true }
+http-body-util = { workspace = true, optional = true }
+tokio-tungstenite = { workspace = true, optional = true }
 
 [[bin]]
 name = "engineioxide-e2e"
@@ -33,7 +36,13 @@ required-features = ["ws-echo"]
 v3 = ["engineioxide/v3"]
 v4 = []
 ws-deflate = ["engineioxide/ws-deflate"]
-ws-echo = ["engineioxide/ws-deflate", "engineioxide/__test_harness"]
+ws-echo = [
+    "engineioxide/ws-deflate",
+    "engineioxide/__test_harness",
+    "dep:futures-util",
+    "dep:http-body-util",
+    "dep:tokio-tungstenite",
+]
 
 [lints]
 workspace = true

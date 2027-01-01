@@ -41,7 +41,7 @@ use super::ws_deflate;
 type WsSink<S> = SplitSink<WebSocketStream<S>, Message>;
 
 /// Create a response for websocket upgrade
-pub(super) fn ws_response<B>(
+pub fn ws_response<B>(
     ws_key: &HeaderValue,
     extensions: Option<HeaderValue>,
 ) -> Response<ResponseBody<B>> {
@@ -62,7 +62,7 @@ pub(super) fn ws_response<B>(
 }
 
 /// The config of the websocket protocol for a connection.
-pub(super) fn ws_config(config: &EngineIoConfig) -> WebSocketConfig {
+pub fn ws_config(config: &EngineIoConfig) -> WebSocketConfig {
     WebSocketConfig::default()
         .read_buffer_size(config.ws_read_buffer_size)
         .max_message_size(Some(config.ws_max_message_size))

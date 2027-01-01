@@ -860,10 +860,13 @@ version = "0.1.0"
 dependencies = [
  "bytes",
  "engineioxide",
+ "futures-util",
+ "http-body-util",
  "hyper",
  "hyper-util",
  "serde_json",
  "tokio",
+ "tokio-tungstenite",
  "tracing",
  "tracing-subscriber",
 ]
