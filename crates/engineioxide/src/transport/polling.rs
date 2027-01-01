@@ -92,10 +92,11 @@ where
         return Err(Error::TransportMismatch);
     }
 
-    // An upgrade sets the flag, then takes the lock. Therefore the flag is read on both sides of `try_lock`:
-    // * after, to see an upgrade that started and took the lock since the first read.
-    // * before, to see an upgrade that was aborted (flag cleared) since `try_lock` failed.
-    // If the upgrade completed in the meantime, the transport is not http anymore.
+    // An upgrade sets the flag, then takes the lock. The flag is read on both sides of `try_lock`:
+    // * after, to see an upgrade that started since the first read.
+    // * before, to see an upgrade that was aborted since `try_lock` failed.
+    // A completed upgrade is seen through the transport.
+    // Not covered: an upgrade that starts after the first read and aborts before the second one.
     let was_upgrading = socket.is_upgrading();
     #[cfg(test)]
     tokio::task::yield_now().await; // lets a test run an upgrade here
