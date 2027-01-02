@@ -1073,7 +1073,7 @@ dependencies = [
 
 [[package]]
 name = "engineioxide"
-version = "0.18.1"
+version = "0.18.2"
 dependencies = [
  "bytes",
  "engineioxide-core",

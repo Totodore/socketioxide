@@ -1,3 +1,11 @@
+# engineioxide 0.18.2
+* fix: a polling request racing the start or the end of a websocket upgrade closed the session with
+`MultipleHttpPollingError`. It is now answered with a noop packet, and a polling request handled right at the end of
+an upgrade can no longer take packets meant for the websocket [#862](https://github.com/Totodore/socketioxide/pull/862), closes [#854](https://github.com/Totodore/socketioxide/issues/854).
+* fix: a connection opened directly in websocket whose open packet could not be sent, for example because the client
+had already reset it, left its session open for good and its disconnect handler was never called. The session is now
+closed with `DisconnectReason::TransportError` [#858](https://github.com/Totodore/socketioxide/pull/858).
+
 # engineioxide 0.18.1
 * 0.18.0 was published without the changes of [#843](https://github.com/Totodore/socketioxide/pull/843) and is yanked. Upgrade from 0.17 directly to 0.18.1.
 * feat(*breaking*): add a `DisconnectReason::ForcedClose` variant, for a connection forcefully closed by the server [#843](https://github.com/Totodore/socketioxide/pull/843).
