@@ -9,7 +9,7 @@ use std::{sync::Arc, time::Duration};
 
 use bytes::Bytes;
 use engineioxide::{
-    Str,
+    ProtocolVersion, Str,
     config::EngineIoConfig,
     handler::EngineIoHandler,
     service::EngineIoService,
@@ -153,6 +153,26 @@ pub async fn ws_heartbeat_timeout() {
         .unwrap();
 
     assert_eq!(data, DisconnectReason::HeartbeatTimeout);
+}
+
+/// The session is created before the open packet is sent.
+#[tokio::test]
+pub async fn ws_handshake_failure() {
+    let (disconnect_tx, mut rx) = mpsc::channel(10);
+    let svc = create_server(MyHandler { disconnect_tx }).await;
+    let (conn, client) = tokio::io::duplex(1024);
+    drop(client);
+
+    let parts = http::Request::<()>::default().into_parts().0;
+    let res = svc.ws_init(conn, ProtocolVersion::V4, None, parts).await;
+    assert!(res.is_err());
+
+    let data = tokio::time::timeout(Duration::from_millis(10), rx.recv())
+        .await
+        .expect("timeout waiting for DisconnectReason::TransportError")
+        .unwrap();
+
+    assert_eq!(data, DisconnectReason::TransportError);
 }
 
 #[tokio::test]
