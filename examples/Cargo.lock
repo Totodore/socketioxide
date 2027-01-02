@@ -3755,7 +3755,7 @@ dependencies = [
 
 [[package]]
 name = "socketioxide"
-version = "0.19.3"
+version = "0.19.2"
 dependencies = [
  "bytes",
  "engineioxide",

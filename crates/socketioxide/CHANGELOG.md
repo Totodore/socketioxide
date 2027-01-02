@@ -1,7 +1,3 @@
-# socketioxide 0.19.3
-* fix: bump `engineioxide` to 0.18.2: a polling request racing a websocket upgrade no longer closes the session [#862](https://github.com/Totodore/socketioxide/pull/862),
-closes [#854](https://github.com/Totodore/socketioxide/issues/854), and a websocket connection whose handshake fails no longer leaves its session open for good [#858](https://github.com/Totodore/socketioxide/pull/858).
-
 # socketioxide 0.19.2
 * fix: with the protocol v5, each socket now has an id of its own in each namespace, instead of the id of its
 engine.io connection, like in the official implementation. Do not rely on `socket.id` being the same across
